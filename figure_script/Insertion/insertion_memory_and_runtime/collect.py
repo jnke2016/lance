@@ -110,7 +110,7 @@ def main(root):
             groups[key] = (src, [])
         groups[key][1].append(g)
 
-    for key, (_, reps) in groups.items():
+    for key, (src, reps) in groups.items():
         times = [float(r["insert_ms"]) for r in reps]
         best = min(times)
         mean = sum(times) / len(times)
@@ -127,6 +127,12 @@ def main(root):
         batch = float(g["batch_E"]) if g["batch_E"] else 0.0
         g["insert_Medges_per_s"] = "%.6f" % (
             batch / (best / 1000.0) / 1e6 if best > 0 and batch else 0.0)
+        # Per-edge cost, so cells that insert different numbers of edges are
+        # comparable. A figure that scatters raw milliseconds across cells is
+        # plotting batch size.
+        g["insert_ns_per_edge"] = "%.6f" % (
+            best * 1e6 / batch if batch else 0.0)
+        g["source_log"] = src
         cells[key] = g
     # --- the streaming protocol -------------------------------------------
     #
@@ -157,7 +163,7 @@ def main(root):
             s_groups[key] = (src, [])
         s_groups[key][1].append(g)
 
-    for key, (_, wins) in s_groups.items():
+    for key, (src, wins) in s_groups.items():
         n = int(wins[0]["n_windows"])
         if n <= 0:
             continue
@@ -179,6 +185,8 @@ def main(root):
         g["stream_Medges_per_s"] = "%.6f" % (cum / (t / 1000.0) / 1e6 if t > 0 else 0.0)
         g["added_MiB"]  = "%.6f" % (float(g["total_MiB"]) - float(g["base_MiB"]))
         g["n_repeats"]  = str(len(reps))
+        g["insert_ns_per_edge"] = "%.6f" % (t * 1e6 / cum if cum else 0.0)
+        g["source_log"] = src
         stream_cells[key] = g
 
     scales, pcts = sorted(scales), sorted(pcts)
@@ -271,6 +279,29 @@ def main(root):
                 if why]
 
     status, s_status = failures(outcome), failures(s_outcome)
+
+    # results.tsv and stream_results.tsv are every row from every log and keep
+    # their history on purpose. These two are the one row per cell the tables
+    # report, after the minimum over repeats and after a later log has
+    # superseded an earlier one, so figures/ never re-derives the rule and
+    # cannot re-derive it differently. A cell whose latest attempt failed is
+    # already gone from cells and stream_cells, so it is absent here too.
+    def write_resolved(path, book, fields):
+        with open(path, "w") as f:
+            f.write("\t".join(["source_log", "scale"] + fields) + "\n")
+            for (b, s, p) in sorted(book, key=lambda k: (k[0], k[1], k[2])):
+                g = book[(b, s, p)]
+                f.write("\t".join([g.get("source_log", ""), str(s)]
+                                  + [g.get(k, "") for k in fields]) + "\n")
+
+    write_resolved(
+        os.path.join(out, "resolved.tsv"), cells,
+        FIELDS + ["insert_n", "insert_rsd_pct", "insert_ns_per_edge"])
+    write_resolved(
+        os.path.join(out, "stream_resolved.tsv"), stream_cells,
+        STREAM_FIELDS + ["total_ms", "w_first_ms", "w_last_ms", "degrade",
+                         "stream_Medges_per_s", "added_MiB", "n_repeats",
+                         "insert_ns_per_edge"])
 
     with open(os.path.join(out, "table.md"), "w") as f:
         f.write("# Insertion cost and footprint growth\n\n")
