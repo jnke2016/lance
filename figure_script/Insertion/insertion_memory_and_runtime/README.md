@@ -345,8 +345,9 @@ a 97 GB card. Nothing about LANCE was measured there. The fix is in
 `updateMemoryManagerHost` copying the device-side manager back to the host.
 That call only surfaces a fault an earlier kernel raised, so the line names
 the synchronisation point rather than the bug, and whether the cause is arena
-exhaustion has not been established. It reproduces at 80% at every scale from
-s22 to s26.
+exhaustion has not been established. It reproduces at 80% at every one of the
+six scales, which is the clue worth following: a fault that is scale
+independent is unlikely to be the arena running out.
 
 ---
 
