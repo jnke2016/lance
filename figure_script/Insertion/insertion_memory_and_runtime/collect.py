@@ -18,6 +18,16 @@ FIELDS = [
     "total_B_per_edge", "insert_Medges_per_s", "note",
 ]
 
+# NOTE 2026-09-28: the STREAM lines are collected here too. They were being
+# written to logs/ and read by nobody, so the dynamic-batching comparison had
+# to be recomputed by hand every time it was asked for. Same file, same
+# rules; see stream_cells below for the one rule that differs.
+STREAM_FIELDS = [
+    "baseline", "graph", "pct", "w", "n_windows", "hot", "V", "base_E",
+    "window_E", "cum_E", "applied_E", "insert_ms", "base_MiB", "total_MiB",
+    "delta_MiB", "total_B_per_edge", "insert_Medges_per_s", "note",
+]
+
 # LANCE first; the rest ordered as in the footprint experiment.
 ORDER = ["MOLT", "Hornet", "cuStinger", "faimGraph", "Gunrock", "GPMA", "LPMA"]
 LABEL = {"MOLT": "LANCE"}
@@ -43,14 +53,26 @@ EMIT = {"MOLT": "MOLT", "HORNET": "Hornet", "CUSTINGER": "cuStinger",
 
 
 def main(root):
-    rows = []
-    for path in sorted(glob.glob(os.path.join(root, "logs", "*.log"))):
+    # NOTE 2026-09-28: mtime, not the filename. Every log here happens to be
+    # sweep_<timestamp>.log so the two orders agree today, but "a later log
+    # wins" is a statement about time and nothing stops a log from being
+    # named otherwise. The footprint experiment had exactly this bug and
+    # reported three-day-old numbers because sweep_all.log sorts after
+    # sweep_20260928_115731.log.
+    paths = sorted(glob.glob(os.path.join(root, "logs", "*.log")),
+                   key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+
+    rows, stream_rows = [], []
+    for path in paths:
+        src = os.path.basename(path)
         for line in open(path, errors="replace"):
-            if not line.startswith("INSERT"):
-                continue
-            g = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line))
-            rows.append((os.path.basename(path),
-                         {k: g.get(k, "").strip('"') for k in FIELDS}))
+            if line.startswith("INSERT"):
+                g = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line))
+                rows.append((src, {k: g.get(k, "").strip('"') for k in FIELDS}))
+            elif line.startswith("STREAM"):
+                g = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line))
+                stream_rows.append(
+                    (src, {k: g.get(k, "").strip('"') for k in STREAM_FIELDS}))
 
     out = os.path.join(root, "results")
     os.makedirs(out, exist_ok=True)
@@ -59,6 +81,11 @@ def main(root):
         f.write("\t".join(["source_log"] + FIELDS) + "\n")
         for src, g in rows:
             f.write("\t".join([src] + [g[k] for k in FIELDS]) + "\n")
+
+    with open(os.path.join(out, "stream_results.tsv"), "w") as f:
+        f.write("\t".join(["source_log"] + STREAM_FIELDS) + "\n")
+        for src, g in stream_rows:
+            f.write("\t".join([src] + [g[k] for k in STREAM_FIELDS]) + "\n")
 
     # (baseline, scale, pct) -> row, one row per cell.
     #
@@ -101,9 +128,65 @@ def main(root):
         g["insert_Medges_per_s"] = "%.6f" % (
             batch / (best / 1000.0) / 1e6 if best > 0 and batch else 0.0)
         cells[key] = g
+    # --- the streaming protocol -------------------------------------------
+    #
+    # A cell here is not one measurement but a sequence: the batch arrives in
+    # n_windows pieces and each piece is timed separately, so what a repeat
+    # produces is a curve and not a number. Grouping therefore differs from
+    # the one-shot path in one way and only one: a repeat is a consecutive
+    # run of n_windows lines, and the repeat kept is the one with the
+    # smallest total, for the same reason the one-shot path keeps the
+    # fastest single run.
+    #
+    # The window curve is the reason this protocol exists, so the summary
+    # keeps its ends: w_first is the cost of inserting into the base graph,
+    # w_last the cost of inserting into a graph that has already absorbed
+    # nine windows, and degrade is their ratio. A structure whose cost per
+    # edge does not depend on how much it already holds has degrade near 1.
+    stream_cells, s_scales, s_pcts = {}, set(), set()
+    s_groups = {}
+    for src, g in stream_rows:
+        m = re.search(r"rmat s(\d+)", g["graph"])
+        if not m or not g["n_windows"]:
+            continue
+        s, p = int(m.group(1)), float(g["pct"])
+        s_scales.add(s)
+        s_pcts.add(p)
+        key = (g["baseline"], s, p)
+        if key not in s_groups or s_groups[key][0] != src:
+            s_groups[key] = (src, [])
+        s_groups[key][1].append(g)
+
+    for key, (_, wins) in s_groups.items():
+        n = int(wins[0]["n_windows"])
+        if n <= 0:
+            continue
+        reps = [wins[i:i + n] for i in range(0, len(wins), n)]
+        # A truncated repeat is a killed run, not a fast one.
+        reps = [r for r in reps if len(r) == n]
+        if not reps:
+            continue
+        total = lambda r: sum(float(x["insert_ms"]) for x in r)
+        best  = min(reps, key=total)
+        t     = total(best)
+        first, last = float(best[0]["insert_ms"]), float(best[-1]["insert_ms"])
+        cum   = float(best[-1]["cum_E"])
+        g = dict(best[-1])
+        g["total_ms"]   = "%.6f" % t
+        g["w_first_ms"] = "%.6f" % first
+        g["w_last_ms"]  = "%.6f" % last
+        g["degrade"]    = "%.6f" % (last / first if first > 0 else 0.0)
+        g["stream_Medges_per_s"] = "%.6f" % (cum / (t / 1000.0) / 1e6 if t > 0 else 0.0)
+        g["added_MiB"]  = "%.6f" % (float(g["total_MiB"]) - float(g["base_MiB"]))
+        g["n_repeats"]  = str(len(reps))
+        stream_cells[key] = g
+
     scales, pcts = sorted(scales), sorted(pcts)
+    s_scales, s_pcts = sorted(s_scales), sorted(s_pcts)
     names = [n for n in ORDER if any((n, s, p) in cells
                                      for s in scales for p in pcts)]
+    s_names = [n for n in ORDER if any((n, s, p) in stream_cells
+                                       for s in s_scales for p in s_pcts)]
 
     def render(rows_):
         w = [max(len(r[c]) for r in rows_) for c in range(len(rows_[0]))]
@@ -126,13 +209,30 @@ def main(root):
             rows_.append(row)
         return render(rows_)
 
+    def stream_table(key, fmt, scale):
+        rows_ = [[""] + [f"{p:g}%" for p in s_pcts]]
+        for n in s_names:
+            row = [LABEL.get(n, n)]
+            for p in s_pcts:
+                g = stream_cells.get((n, scale, p))
+                row.append(fmt % float(g[key]) if g else "n/a")
+            rows_.append(row)
+        return render(rows_)
+
     # A cell's outcome is the rc line that follows its "----- B sN pct=P"
     # marker, so a failure is reported with the cell it belongs to rather
     # than as a bare baseline name. Keyed by cell and overwritten as logs are
     # read in chronological order, so a cell that failed once and succeeded
     # on a later run leaves the table rather than haunting it.
-    outcome, cell = {}, None
-    for path in sorted(glob.glob(os.path.join(root, "logs", "*.log"))):
+    #
+    # NOTE 2026-09-28: kept per mode. A log is a streaming sweep or a
+    # one-shot sweep, never both, and the marker lines are identical in the
+    # two, so pooling their exit codes would let a one-shot timeout delete a
+    # perfectly good streaming measurement of the same cell.
+    stream_logs = {src for src, _ in stream_rows}
+    outcome, s_outcome, cell = {}, {}, None
+    for path in paths:
+        book = s_outcome if os.path.basename(path) in stream_logs else outcome
         for line in open(path, errors="replace"):
             m = re.match(r"-----\s+(\S+)\s+s(\d+)\s+pct=([0-9.]+)", line)
             if m:
@@ -147,9 +247,9 @@ def main(root):
                 # A skip never overwrites a real outcome: the reason a cell
                 # is skipped is that it was measured to fail, and that
                 # measurement is the result worth reporting.
-                outcome.setdefault(cell, "skipped, see run_insertion.sh")
+                book.setdefault(cell, "skipped, see run_insertion.sh")
             else:
-                outcome[cell] = None if code == "0" \
+                book[cell] = None if code == "0" \
                     else EXIT.get(code, "exit " + code)
     # A cell whose most recent attempt failed has no current measurement, so
     # any record still sitting in `cells` for it came from an older log and
@@ -161,10 +261,16 @@ def main(root):
     for c, why in outcome.items():
         if why:
             cells.pop(c, None)
+    for c, why in s_outcome.items():
+        if why:
+            stream_cells.pop(c, None)
 
-    status = [(LABEL.get(c[0], c[0]), "s%d" % c[1], "%g%%" % c[2], why)
-              for c, why in sorted(outcome.items(), key=lambda kv: kv[0][1:])
-              if why]
+    def failures(book):
+        return [(LABEL.get(c[0], c[0]), "s%d" % c[1], "%g%%" % c[2], why)
+                for c, why in sorted(book.items(), key=lambda kv: kv[0][1:])
+                if why]
+
+    status, s_status = failures(outcome), failures(s_outcome)
 
     with open(os.path.join(out, "table.md"), "w") as f:
         f.write("# Insertion cost and footprint growth\n\n")
@@ -197,7 +303,47 @@ def main(root):
             f.write(render([["baseline", "scale", "batch", "outcome"]]
                            + [list(r) for r in status]))
 
-    print(f"{len(rows)} measurements -> results/results.tsv, results/table.md")
+        if stream_cells:
+            f.write("\n---\n\n# Dynamic batching\n\n")
+            f.write("The same batch, delivered in windows instead of all at "
+                    "once. Each window is\ntimed on its own, so a cell is a "
+                    "curve: the structure absorbing window k has\nalready "
+                    "absorbed k-1 of them. Columns are still the batch as a "
+                    "percentage of\nthe base edge count, and the windows "
+                    "divide that batch, they do not multiply it.\n")
+            f.write("\nA repeat is the whole sequence of windows and the "
+                    "repeat kept is the one with\nthe smallest total, "
+                    "matching the one-shot rule. `degrade` is the last "
+                    "window's\ntime over the first's: a structure whose cost "
+                    "per edge is independent of how\nmuch it already holds "
+                    "sits near 1, and anything above that is the price of "
+                    "the\nedges already there.\n")
+            for s in s_scales:
+                f.write(f"\n---\n\n## Scale {s}, streaming\n")
+                f.write("\n### Total insertion time over all windows, ms\n\n")
+                f.write(stream_table("total_ms", "%.2f", s))
+                f.write("\n### First window, ms\n\n")
+                f.write(stream_table("w_first_ms", "%.2f", s))
+                f.write("\n### Last window, ms\n\n")
+                f.write(stream_table("w_last_ms", "%.2f", s))
+                f.write("\n### Degradation, last window / first window\n\n")
+                f.write(stream_table("degrade", "%.2f", s))
+                f.write("\n### Throughput over the whole sequence, Medge/s\n\n")
+                f.write(stream_table("stream_Medges_per_s", "%.1f", s))
+                f.write("\n### Device memory added over the sequence, MiB\n\n")
+                f.write(stream_table("added_MiB", "%.0f", s))
+                f.write("\n### Total bytes per edge at the last window\n\n")
+                f.write(stream_table("total_B_per_edge", "%.2f", s))
+                f.write("\n### Windows per cell\n\n")
+                f.write(stream_table("n_windows", "%.0f", s))
+            if s_status:
+                f.write("\n---\n\n## Streaming cases that did not complete\n\n")
+                f.write(render([["baseline", "scale", "batch", "outcome"]]
+                               + [list(r) for r in s_status]))
+
+    print(f"{len(rows)} one-shot and {len(stream_rows)} window measurements "
+          f"-> results/results.tsv, results/stream_results.tsv, "
+          f"results/table.md")
 
 
 if __name__ == "__main__":

@@ -302,6 +302,54 @@ kept showing numbers from the run where the insertion stored nothing.
 
 ---
 
+## Every `n/a`, and which of five reasons it is
+
+An `n/a` in `results/table.md` is not one claim. These are five different
+statements, they will be re-run on different terms, and reading them as one
+gets the conclusions wrong. The one-shot protocol as of 2026-09-28:
+
+| reason | cells | is it a limit of the baseline? |
+|---|---|---|
+| never attempted | cuStinger, GPMA, LPMA at s26 and s27; Gunrock at s27 | unknown. Not run, so it is not in the failure table either |
+| skipped, measured to fail once | Gunrock, 11 cells; Hornet s26 80%, s27 40%, s27 80% | yes for Gunrock, yes for Hornet one-shot but NOT under streaming |
+| exceeded the cap | faimGraph s26 20%, 40% and s27 10%, 20%, 40%; `GUNROCK_BIGPOOL` s24 80%, s25 40%, 80%, s26 40%, 80% | yes, and not marginally |
+| `SIGABRT`, out of memory | GPMA s25 80%; LANCE s27 80% | for GPMA yes, for LANCE no. See below |
+| `error exit`, illegal memory access | faimGraph at 80%, every scale from s22 to s27 | unresolved |
+
+**Never attempted** is `baselines_for_scale`, the next section. The cells were
+never run, so they appear in neither the tables nor the failure list, and
+anyone re-running them starts from nothing.
+
+**Skipped** is `skip_cell`, the section after that. It is a cached measurement
+and not a rule: each entry failed once on the one-shot protocol and is skipped
+thereafter, which is why the log records `rc=skipped` rather than an exit code.
+Hornet's three entries are the ones to watch, because `skip_cell` returns
+early under `--stream_windows` and those cells do complete when the batch
+arrives in windows.
+
+**The cap** is not a near miss for faimGraph. Its s26 10% cell took 290 s
+against a 120 s cap, so every larger cell is hopeless rather than borderline,
+and raising the cap is not the fix. `GUNROCK_BIGPOOL` hitting the cap is the
+2 GiB-pool build spinning in `warp_allocate`, which has no exhaustion exit
+and so never fails; it stops making progress instead.
+
+**`SIGABRT` needs separating by cause.** GPMA at s25 80% is the structure
+exhausting the device. LANCE at s27 80% is not: RMM failed on a single
+12.59 GiB request from the batch generator, which is the harness running out
+of room to hold a 1.69 billion edge batch beside a 2.11 billion edge base on
+a 97 GB card. Nothing about LANCE was measured there. The fix is in
+`graph_source.cu`, generating the batch in pieces, not in LANCE.
+
+**faimGraph's 80% crash is still open.** The fault is reported from
+`MemoryManager.cuh:112`, which is the `cudaMemcpy` in
+`updateMemoryManagerHost` copying the device-side manager back to the host.
+That call only surfaces a fault an earlier kernel raised, so the line names
+the synchronisation point rather than the bug, and whether the cause is arena
+exhaustion has not been established. It reproduces at 80% at every scale from
+s22 to s26.
+
+---
+
 ## Which cells are skipped, and why
 
 Two levels of exclusion, both in `run_insertion.sh`.
@@ -433,9 +481,10 @@ here.
 | | |
 |---|---|
 | `run_insertion.sh` | the script that produced everything in `results/` |
-| `collect.py` | parses the `INSERT` lines out of `logs/` into `results/` |
-| `results/results.tsv` | every measurement, one row each, tagged with its source log |
-| `results/table.md` | the generated tables, four per scale plus the failures |
+| `collect.py` | parses the `INSERT` and `STREAM` lines out of `logs/` into `results/`. Logs are ordered by mtime, since "a later log wins" is a statement about time and the footprint experiment had exactly this bug with a log whose name sorted after a timestamped one. Exit codes are kept per mode, so a one-shot timeout cannot delete a streaming measurement of the same cell |
+| `results/results.tsv` | every one-shot measurement, one row each, tagged with its source log |
+| `results/stream_results.tsv` | every streaming window, one row each, tagged with its source log |
+| `results/table.md` | the generated tables: five per scale one-shot, eight per scale streaming, plus the failures for each |
 | `logs/*.log` | the raw runs the tables come from, three of them |
 | `logs/superseded/` | earlier sweeps that no longer back any cell, kept as the record of how the current numbers were reached; `collect.py` does not recurse |
 | `logs/cross_check_gpu0/` | LANCE and Hornet re-measured on device 0 to test whether device 6 was penalising them. It was not: median ratio 1.03 across 69 shared cells |

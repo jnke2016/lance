@@ -1,0 +1,481 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * See graph_source.h. This is the only translation unit that sees both cuGraph
+ * and the baselines' pointer-only interface, and it exports nothing but plain
+ * pointers so no baseline TU ever includes a cuGraph header.
+ */
+
+#include "utilities/graph_file_reader.hpp"
+#include "utilities/graph_source.h"
+#include "utilities/test_graphs.hpp"
+
+#include <raft/core/handle.hpp>
+#include <raft/random/rng.cuh>
+#include <raft/random/rng_state.hpp>
+#include <raft/util/cudart_utils.hpp>
+
+#include <rmm/device_uvector.hpp>
+
+#include <cuda/std/tuple>
+#include <thrust/binary_search.h>
+#include <thrust/copy.h>
+#include <thrust/distance.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/zip_iterator.h>
+#include <thrust/remove.h>
+#include <thrust/set_operations.h>
+#include <thrust/sort.h>
+#include <thrust/unique.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace graph_src {
+
+namespace {
+
+using vertex_t = int32_t;
+
+/**
+ * @brief Drop self loops, sort by (src, dst), drop duplicates.
+ *
+ * Every baseline gets this list and no other. Self loops and repeated
+ * neighbours are not a property of the data structure under test, they are a
+ * property of whichever reader each project happens to ship, and leaving them
+ * in makes the footprint of a structure that stores them look larger than one
+ * that silently drops them. MOLT cannot represent a repeated neighbour at all
+ * (its index routes by disjoint key ranges), so this pass is also what makes
+ * the comparison expressible.
+ */
+void canonicalize(raft::handle_t const& handle,
+                  rmm::device_uvector<vertex_t>& srcs,
+                  rmm::device_uvector<vertex_t>& dsts)
+{
+  auto policy = handle.get_thrust_policy();
+  auto first  = thrust::make_zip_iterator(srcs.begin(), dsts.begin());
+
+  auto const kept = static_cast<size_t>(thrust::distance(
+    first,
+    thrust::remove_if(policy, first, first + srcs.size(), [] __device__(auto e) {
+      return cuda::std::get<0>(e) == cuda::std::get<1>(e);
+    })));
+  srcs.resize(kept, handle.get_stream());
+  dsts.resize(kept, handle.get_stream());
+
+  first      = thrust::make_zip_iterator(srcs.begin(), dsts.begin());
+  thrust::sort(policy, first, first + srcs.size());
+  auto const uniq =
+    static_cast<size_t>(thrust::distance(first, thrust::unique(policy, first, first + srcs.size())));
+  srcs.resize(uniq, handle.get_stream());
+  dsts.resize(uniq, handle.get_stream());
+  handle.sync_stream();
+}
+
+// Append the reverse of every edge. Off by default: R-MAT has never been
+// symmetrized in any earlier MOLT measurement, and turning it on silently here
+// would make this study's numbers incomparable with those.
+void symmetrize(raft::handle_t const& handle,
+                rmm::device_uvector<vertex_t>& srcs,
+                rmm::device_uvector<vertex_t>& dsts)
+{
+  auto const n = srcs.size();
+  srcs.resize(n * 2, handle.get_stream());
+  dsts.resize(n * 2, handle.get_stream());
+  thrust::copy(handle.get_thrust_policy(), dsts.begin(), dsts.begin() + n, srcs.begin() + n);
+  thrust::copy(handle.get_thrust_policy(), srcs.begin(), srcs.begin() + n, dsts.begin() + n);
+}
+
+}  // namespace
+
+struct Source {
+  explicit Source(int device_id)
+  {
+    cudaSetDevice(device_id);
+    handle = std::make_unique<raft::handle_t>();
+  }
+
+  std::unique_ptr<raft::handle_t> handle{};
+  std::unique_ptr<rmm::device_uvector<vertex_t>> srcs{};
+  std::unique_ptr<rmm::device_uvector<vertex_t>> dsts{};
+  std::vector<vertex_t> h_srcs{};
+  std::vector<vertex_t> h_dsts{};
+  std::unique_ptr<rmm::device_uvector<vertex_t>> d_offsets{};
+  std::vector<vertex_t> h_offsets{};
+  vertex_t num_vertices{0};
+  std::string label{};
+
+  // insertion batch, generated once at the largest fraction asked for
+  std::unique_ptr<rmm::device_uvector<vertex_t>> b_srcs{};
+  std::unique_ptr<rmm::device_uvector<vertex_t>> b_dsts{};
+  std::vector<vertex_t> h_b_srcs{};
+  std::vector<vertex_t> h_b_dsts{};
+  double batch_fraction{0.0};
+
+  // streaming: the batch permuted into timestamp order, plus the window
+  // boundaries. The windows are consecutive slices of that permutation, so a
+  // window costs a pointer and a count rather than a copy.
+  std::unique_ptr<rmm::device_uvector<vertex_t>> s_srcs{};
+  std::unique_ptr<rmm::device_uvector<vertex_t>> s_dsts{};
+  std::vector<vertex_t> h_s_srcs{};
+  std::vector<vertex_t> h_s_dsts{};
+  std::vector<int64_t> window_begin{};   // size n_windows + 1
+  double stream_fraction{-1.0};
+  int stream_windows{0};
+  double stream_hot{-1.0};
+  size_t scale{0};
+  size_t edge_factor{0};
+  bool from_rmat{false};
+};
+
+namespace {
+
+void finish(Source* src, bool do_symmetrize)
+{
+  auto& handle = *src->handle;
+  if (do_symmetrize) { symmetrize(handle, *src->srcs, *src->dsts); }
+  canonicalize(handle, *src->srcs, *src->dsts);
+}
+
+}  // namespace
+
+Source* create_rmat(int scale, int edge_factor, int device_id, bool do_symmetrize)
+{
+  auto* src = new Source(device_id);
+  cugraph::test::Rmat_Usecase usecase(static_cast<size_t>(scale),
+                                      static_cast<size_t>(edge_factor),
+                                      0.57,
+                                      0.19,
+                                      0.19,
+                                      0 /* base_seed */,
+                                      true /* undirected */,
+                                      false /* scramble_vertex_ids */);
+
+  auto [s, d, n] = usecase.construct_edgelist<vertex_t>(*src->handle);
+  src->srcs = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(s));
+  src->dsts = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(d));
+  src->num_vertices = n;
+  src->label        = usecase.label();
+  src->scale        = static_cast<size_t>(scale);
+  src->edge_factor  = static_cast<size_t>(edge_factor);
+  src->from_rmat    = true;
+  finish(src, do_symmetrize);
+  return src;
+}
+
+Source* create_from_file(char const* path, int device_id, bool do_symmetrize)
+{
+  auto* src     = new Source(device_id);
+  auto& handle  = *src->handle;
+  auto const in = file::read(std::string{path});
+
+  src->srcs = std::make_unique<rmm::device_uvector<vertex_t>>(in.srcs.size(), handle.get_stream());
+  src->dsts = std::make_unique<rmm::device_uvector<vertex_t>>(in.dsts.size(), handle.get_stream());
+  raft::update_device(src->srcs->data(), in.srcs.data(), in.srcs.size(), handle.get_stream());
+  raft::update_device(src->dsts->data(), in.dsts.data(), in.dsts.size(), handle.get_stream());
+  src->num_vertices = in.num_vertices;
+
+  std::string stem{path};
+  auto const slash = stem.find_last_of('/');
+  if (slash != std::string::npos) { stem = stem.substr(slash + 1); }
+  src->label = stem + " [" + in.format + "]";
+
+  finish(src, do_symmetrize);
+  return src;
+}
+
+void destroy(Source* src) { delete src; }
+
+EdgeList edges(Source* src)
+{
+  EdgeList out;
+  out.d_srcs       = src->srcs->data();
+  out.d_dsts       = src->dsts->data();
+  out.num_edges    = static_cast<int64_t>(src->srcs->size());
+  out.num_vertices = src->num_vertices;
+  return out;
+}
+
+EdgeList host_edges(Source* src)
+{
+  auto out = edges(src);
+  if (src->h_srcs.empty()) {
+    auto& handle = *src->handle;
+    src->h_srcs.resize(src->srcs->size());
+    src->h_dsts.resize(src->dsts->size());
+    raft::update_host(
+      src->h_srcs.data(), src->srcs->data(), src->srcs->size(), handle.get_stream());
+    raft::update_host(
+      src->h_dsts.data(), src->dsts->data(), src->dsts->size(), handle.get_stream());
+    handle.sync_stream();
+  }
+  out.h_srcs = src->h_srcs.data();
+  out.h_dsts = src->h_dsts.data();
+  return out;
+}
+
+Csr device_csr(Source* src)
+{
+  auto& handle = *src->handle;
+  if (!src->d_offsets) {
+    // The list is already sorted by (src, dst), so the offsets are the lower
+    // bound of each vertex id in the source column.
+    src->d_offsets = std::make_unique<rmm::device_uvector<vertex_t>>(
+      static_cast<size_t>(src->num_vertices) + 1, handle.get_stream());
+    thrust::lower_bound(handle.get_thrust_policy(),
+                        src->srcs->begin(),
+                        src->srcs->end(),
+                        thrust::make_counting_iterator(vertex_t{0}),
+                        thrust::make_counting_iterator(src->num_vertices + 1),
+                        src->d_offsets->begin());
+    handle.sync_stream();
+  }
+  return Csr{src->d_offsets->data(),
+             src->dsts->data(),
+             src->num_vertices,
+             static_cast<int64_t>(src->dsts->size())};
+}
+
+Csr host_csr(Source* src)
+{
+  auto const d = device_csr(src);
+  auto const h = host_edges(src);
+  if (src->h_offsets.empty()) {
+    auto& handle = *src->handle;
+    src->h_offsets.resize(static_cast<size_t>(src->num_vertices) + 1);
+    raft::update_host(
+      src->h_offsets.data(), d.offsets, src->h_offsets.size(), handle.get_stream());
+    handle.sync_stream();
+  }
+  return Csr{src->h_offsets.data(), h.h_dsts, d.num_vertices, d.num_edges};
+}
+
+namespace {
+
+// Remove from (bs, bd) every pair that already appears in (as, ad). Both are
+// sorted by (src, dst) on entry, which canonicalize guarantees.
+void difference(raft::handle_t const& handle,
+                rmm::device_uvector<vertex_t> const& as,
+                rmm::device_uvector<vertex_t> const& ad,
+                rmm::device_uvector<vertex_t>& bs,
+                rmm::device_uvector<vertex_t>& bd)
+{
+  auto policy = handle.get_thrust_policy();
+  auto base   = thrust::make_zip_iterator(as.begin(), ad.begin());
+  auto cand   = thrust::make_zip_iterator(bs.begin(), bd.begin());
+
+  rmm::device_uvector<vertex_t> ks(bs.size(), handle.get_stream());
+  rmm::device_uvector<vertex_t> kd(bd.size(), handle.get_stream());
+  auto keep = thrust::make_zip_iterator(ks.begin(), kd.begin());
+
+  auto const last = thrust::set_difference(
+    policy, cand, cand + bs.size(), base, base + as.size(), keep);
+  auto const n = static_cast<size_t>(thrust::distance(keep, last));
+  ks.resize(n, handle.get_stream());
+  kd.resize(n, handle.get_stream());
+  handle.sync_stream();
+  bs = std::move(ks);
+  bd = std::move(kd);
+}
+
+}  // namespace
+
+EdgeList insert_batch(Source* src, double fraction)
+{
+  auto& handle = *src->handle;
+
+  if (!src->b_srcs || fraction > src->batch_fraction) {
+    auto const want =
+      static_cast<size_t>(static_cast<double>(src->srcs->size()) * fraction);
+
+    rmm::device_uvector<vertex_t> bs(0, handle.get_stream());
+    rmm::device_uvector<vertex_t> bd(0, handle.get_stream());
+
+    if (src->from_rmat) {
+      // Seed 1 against the base's seed 0: a different draw of the same
+      // distribution, so the batch has the base's degree skew rather than a
+      // uniform one, which is what makes the insertion cost representative.
+      cugraph::test::Rmat_Usecase second(
+        src->scale, src->edge_factor, 0.57, 0.19, 0.19, 1 /* base_seed */, true, false);
+      auto [s, d, ignored] = second.construct_edgelist<vertex_t>(handle);
+      bs                   = std::move(s);
+      bd                   = std::move(d);
+    } else {
+      // No second stream for a file, so draw uniform pairs. Oversample: the
+      // difference below removes collisions with the base.
+      auto const n = std::min<size_t>(want * 2 + 1024, src->srcs->size() * 2);
+      bs.resize(n, handle.get_stream());
+      bd.resize(n, handle.get_stream());
+      raft::random::RngState rng{1};
+      raft::random::uniformInt(
+        handle, rng, bs.data(), bs.size(), vertex_t{0}, src->num_vertices);
+      raft::random::uniformInt(
+        handle, rng, bd.data(), bd.size(), vertex_t{0}, src->num_vertices);
+    }
+
+    canonicalize(handle, bs, bd);
+    difference(handle, *src->srcs, *src->dsts, bs, bd);
+
+    // Shuffle before anyone takes a prefix of this.
+    //
+    // canonicalize sorts by (src, dst), so a prefix of the sorted array is
+    // every edge of the lowest-numbered sources rather than a sample of the
+    // graph. Measured at scale 22 before this was added: a 1% batch spanned
+    // sources 7 to 22,059 and touched 19,140 distinct vertices, 0.46% of the
+    // 4.2M in the graph, so every new edge piled onto a narrow contiguous
+    // slice of the ID space. That is a different workload from the one
+    // intended, and close to a worst case for per-vertex locking and for
+    // reallocation, since the same few adjacency lists are hit over and over.
+    //
+    // A random permutation makes a prefix a uniform random sample of the
+    // batch, which is also what the survey's model produces: it assigns each
+    // edge a random timestamp and cuts the stream by time, so a batch is
+    // spread across the whole vertex set.
+    {
+      rmm::device_uvector<uint32_t> key(bs.size(), handle.get_stream());
+      raft::random::RngState shuffle_rng{11};
+      raft::random::uniformInt(
+        handle, shuffle_rng, key.data(), key.size(), uint32_t{0}, ~uint32_t{0});
+      auto pair = thrust::make_zip_iterator(bs.begin(), bd.begin());
+      thrust::sort_by_key(handle.get_thrust_policy(), key.begin(), key.end(), pair);
+      handle.sync_stream();
+    }
+
+    src->b_srcs         = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(bs));
+    src->b_dsts         = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(bd));
+    src->batch_fraction = fraction;
+    src->h_b_srcs.clear();
+    src->h_b_dsts.clear();
+  }
+
+  auto const want =
+    static_cast<size_t>(static_cast<double>(src->srcs->size()) * fraction);
+
+  EdgeList out;
+  out.d_srcs       = src->b_srcs->data();
+  out.d_dsts       = src->b_dsts->data();
+  out.num_edges    = static_cast<int64_t>(std::min(want, src->b_srcs->size()));
+  out.num_vertices = src->num_vertices;
+  return out;
+}
+
+int stream_init(Source* src, double fraction, int n_windows, double hot)
+{
+  if (n_windows < 1) n_windows = 1;
+  if (src->stream_fraction == fraction && src->stream_windows == n_windows &&
+      src->stream_hot == hot) {
+    return src->stream_windows;
+  }
+
+  auto& handle = *src->handle;
+  auto const batch = insert_batch(src, fraction);
+  auto const n     = static_cast<size_t>(batch.num_edges);
+
+  // Give every edge a timestamp and sort by it. Sorting by a uniform random
+  // key is a permutation, so this is a shuffle; the timestamps themselves
+  // are not kept because only the ordering and the window boundaries matter.
+  //
+  // `hot` bends the distribution. t = u^(1+hot) with u uniform on [0,1)
+  // leaves t uniform at hot = 0 and pushes mass towards 0 as hot grows, so
+  // early windows fill up and later ones thin out. That is the hot/quiet
+  // split the survey generates by controlling its timestamp distribution.
+  rmm::device_uvector<float> ts(n, handle.get_stream());
+  raft::random::RngState rng{7};
+  raft::random::uniform(handle, rng, ts.data(), n, 0.0f, 1.0f);
+  if (hot > 0.0) {
+    auto const e = 1.0f + static_cast<float>(hot);
+    thrust::transform(handle.get_thrust_policy(), ts.begin(), ts.end(), ts.begin(),
+                      [e] __device__(float u) { return powf(u, e); });
+  }
+
+  rmm::device_uvector<vertex_t> ss(n, handle.get_stream());
+  rmm::device_uvector<vertex_t> sd(n, handle.get_stream());
+  thrust::copy(handle.get_thrust_policy(), batch.d_srcs, batch.d_srcs + n, ss.begin());
+  thrust::copy(handle.get_thrust_policy(), batch.d_dsts, batch.d_dsts + n, sd.begin());
+  auto zip = thrust::make_zip_iterator(ss.begin(), sd.begin());
+  thrust::sort_by_key(handle.get_thrust_policy(), ts.begin(), ts.end(), zip);
+
+  // Window w holds the edges whose timestamp lies in [w/N, (w+1)/N). Since
+  // ts is now sorted, each boundary is a lower_bound.
+  std::vector<int64_t> begin(static_cast<size_t>(n_windows) + 1, 0);
+  rmm::device_uvector<float> cuts(static_cast<size_t>(n_windows) + 1, handle.get_stream());
+  {
+    std::vector<float> h_cuts(static_cast<size_t>(n_windows) + 1);
+    for (int w = 0; w <= n_windows; ++w)
+      h_cuts[static_cast<size_t>(w)] = static_cast<float>(w) / static_cast<float>(n_windows);
+    raft::update_device(cuts.data(), h_cuts.data(), h_cuts.size(), handle.get_stream());
+  }
+  rmm::device_uvector<int64_t> pos(static_cast<size_t>(n_windows) + 1, handle.get_stream());
+  thrust::lower_bound(handle.get_thrust_policy(), ts.begin(), ts.end(),
+                      cuts.begin(), cuts.end(), pos.begin());
+  raft::update_host(begin.data(), pos.data(), pos.size(), handle.get_stream());
+  handle.sync_stream();
+  begin.front() = 0;
+  begin.back()  = static_cast<int64_t>(n);
+
+  src->s_srcs = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(ss));
+  src->s_dsts = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(sd));
+  src->h_s_srcs.clear();
+  src->h_s_dsts.clear();
+  src->window_begin    = std::move(begin);
+  src->stream_fraction = fraction;
+  src->stream_windows  = n_windows;
+  src->stream_hot      = hot;
+  return n_windows;
+}
+
+EdgeList stream_window(Source* src, int w)
+{
+  EdgeList out;
+  out.num_vertices = src->num_vertices;
+  if (!src->s_srcs || w < 0 || w >= src->stream_windows) return out;
+  auto const b = src->window_begin[static_cast<size_t>(w)];
+  auto const e = src->window_begin[static_cast<size_t>(w) + 1];
+  out.d_srcs    = src->s_srcs->data() + b;
+  out.d_dsts    = src->s_dsts->data() + b;
+  out.num_edges = e - b;
+  return out;
+}
+
+EdgeList host_stream_window(Source* src, int w)
+{
+  auto out = stream_window(src, w);
+  if (!src->s_srcs) return out;
+  if (src->h_s_srcs.empty()) {
+    auto& handle = *src->handle;
+    auto const n = src->s_srcs->size();
+    src->h_s_srcs.resize(n);
+    src->h_s_dsts.resize(n);
+    raft::update_host(src->h_s_srcs.data(), src->s_srcs->data(), n, handle.get_stream());
+    raft::update_host(src->h_s_dsts.data(), src->s_dsts->data(), n, handle.get_stream());
+    handle.sync_stream();
+  }
+  auto const b = src->window_begin[static_cast<size_t>(w)];
+  out.h_srcs   = src->h_s_srcs.data() + b;
+  out.h_dsts   = src->h_s_dsts.data() + b;
+  return out;
+}
+
+EdgeList host_insert_batch(Source* src, double fraction)
+{
+  auto out = insert_batch(src, fraction);
+  if (src->h_b_srcs.empty()) {
+    auto& handle = *src->handle;
+    src->h_b_srcs.resize(src->b_srcs->size());
+    src->h_b_dsts.resize(src->b_dsts->size());
+    raft::update_host(
+      src->h_b_srcs.data(), src->b_srcs->data(), src->b_srcs->size(), handle.get_stream());
+    raft::update_host(
+      src->h_b_dsts.data(), src->b_dsts->data(), src->b_dsts->size(), handle.get_stream());
+    handle.sync_stream();
+  }
+  out.h_srcs = src->h_b_srcs.data();
+  out.h_dsts = src->h_b_dsts.data();
+  return out;
+}
+
+char const* label(Source* src) { return src->label.c_str(); }
+
+}  // namespace graph_src
