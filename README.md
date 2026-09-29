@@ -133,3 +133,83 @@ scale 26 where its per-vertex tables otherwise exhaust the pool they share.
 The sweep scripts in each experiment directory wrap all of the above, and
 running one of those is the intended entry point rather than invoking a binary
 by hand.
+
+## Running the experiments
+
+Three sweeps produce every number in the paper. Each script builds what it
+needs, runs every cell inside the container, writes one log into its own
+`logs/`, and regenerates `results/` when it finishes. All of them take
+`--device N`, and a sweep should own its GPU for the duration.
+
+**Footprint after graph creation.**
+
+```bash
+cd figure_script/memory_footprint/memory_foot_print_graph_creation
+./run_memory_footprint.sh --device 0 --scales "22 23 24 25 26 27"
+```
+
+**Insertion, whole batch at once.**
+
+```bash
+cd figure_script/Insertion/insertion_memory_and_runtime
+./run_insertion.sh --device 0 --scales "22 23 24 25 26 27"
+```
+
+**Insertion, batch split into ten groups.** The same script with two more
+flags. `--stream_windows 10` cuts the batch into ten, and `--stream_hot 0`
+draws the timestamps uniformly so the ten come out near-equal in size; above
+0 the mass shifts towards the early groups, giving busy and quiet periods.
+
+```bash
+./run_insertion.sh --device 0 --scales 25 --stream_windows 10 --stream_hot 0
+```
+
+`--baselines` restricts a sweep to a subset, which is what to use after a
+change that touches only one structure, since the others are unaffected and a
+full sweep costs hours:
+
+```bash
+./run_insertion.sh --baselines "MOLT" --device 0 --scales 26
+./run_memory_footprint.sh --baselines "MOLT" --device 0 --scales "22 23 24 25 26 27"
+```
+
+A full sweep runs for hours, so start it detached and it will survive a lost
+connection:
+
+```bash
+setsid nohup ./run_insertion.sh --device 0 > /path/to/sweep.out 2>&1 </dev/null & disown
+```
+
+### LANCE flags
+
+The sweep scripts state LANCE's build flags rather than leaving them to the
+benchmark's defaults, because the defaults are not the configuration the paper
+measures. Both experiments use:
+
+```
+--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1
+```
+
+and the insertion sweep adds `--rmm_pool`. The footprint sweep does not,
+because there a pool would take its slab from the driver up front and the
+device column would report the slab rather than the structure. Each
+experiment's README explains what the four flags do and why they are on.
+
+### Regenerating tables and figures without re-running
+
+Both collection scripts are invoked automatically at the end of a sweep, but
+they only parse `logs/`, so they can be re-run at any time:
+
+```bash
+python3 collect.py .        # insertion: results.tsv, stream_results.tsv, table.md
+python3 make_tables.py .    # footprint: results.tsv, resolved.tsv, table.md
+```
+
+Figures read the resolved files those produce, never the raw logs, so a figure
+cannot disagree with a table:
+
+```bash
+python3 figures/plot_inflation.py                                   # footprint
+python3 figures/static_batch_insertion/plot_static_batch.py         # insertion, at once
+python3 figures/dynamic_batch_insertion/plot_dynamic_batch.py       # insertion, ten groups
+```

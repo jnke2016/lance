@@ -20,18 +20,51 @@ LPMA.
 ## Reproducing it
 
 ```bash
-cd /raid/jnke/time-series/dynamic_graphs/IPDPS/figure_script/Insertion/insertion_memory_and_runtime
+cd figure_script/Insertion/insertion_memory_and_runtime
 ./run_insertion.sh                        # full sweep, s22..s27 x 0.1%..80%
 ./run_insertion.sh --scales "22 25"       # a subset of scales
 ./run_insertion.sh --pcts "1 10"          # a subset of batch sizes
+./run_insertion.sh --device 0             # which GPU the sweep owns
+./run_insertion.sh --baselines "MOLT"     # one structure instead of seven
 ./run_insertion.sh --cap 60               # tighter per-cell wall clock
 ```
 
+The whole batch arrives in one call unless `--stream_windows` is given, which
+cuts it into that many groups delivered one after another, each into a
+structure the earlier groups have already grown. `--stream_hot` shapes the
+timestamps that decide the split: at 0 they are uniform and the groups come
+out near-equal in size, and above 0 the mass shifts towards the early groups,
+giving busy and quiet periods. The figures in `figures/dynamic_batch_insertion`
+are produced by:
+
+```bash
+./run_insertion.sh --scales 25 --stream_windows 10 --stream_hot 0
+```
+
+A full sweep runs for hours. Start it detached and it survives a lost
+connection:
+
+```bash
+setsid nohup ./run_insertion.sh --device 0 > /path/to/sweep.out 2>&1 </dev/null & disown
+```
+
 The script runs every cell, writes `logs/sweep_<timestamp>.log`, and then
-calls `collect.py` to regenerate `results/results.tsv` and
-`results/table.md`. Nothing in `results/` is written by hand. Re-running a
-cell supersedes it rather than duplicating it: `collect.py` keys on
-(baseline, scale, percentage) and a later log wins.
+calls `collect.py` to regenerate `results/`. Nothing there is written by hand.
+Re-running a cell supersedes it rather than duplicating it: `collect.py` keys
+on (baseline, scale, percentage) and a later log wins, ordered by mtime.
+
+`collect.py` can be re-run on its own at any time, since it only parses
+`logs/`. It writes `results.tsv` and `stream_results.tsv`, which keep every
+row from every log including superseded ones, and `resolved.tsv` and
+`stream_resolved.tsv`, which hold the one row per cell the tables report. The
+plotting scripts read only the resolved pair, so a figure cannot disagree with
+a table:
+
+```bash
+python3 collect.py .
+python3 figures/static_batch_insertion/plot_static_batch.py
+python3 figures/dynamic_batch_insertion/plot_dynamic_batch.py
+```
 
 ### Environment
 
@@ -39,9 +72,9 @@ Everything runs inside the project container. Nothing here builds on the host.
 
 | | |
 |---|---|
-| container | `lucid_burnell`, full id `fcc093ab2aa67a8f2c22e1980dd12258acea1a18ba3c7a6d7a56c5dae9259a11` |
+| container | `condaforge/miniforge3:latest`; the name is yours, exported as `LANCE_CONTAINER` |
 | image | `condaforge/miniforge3:latest` |
-| mount | `/raid/jnke/time-series` at the identical path inside, so every path in this README is valid on both sides |
+| mount | the repository root at the identical path inside, so every path in this README is valid on both sides |
 | conda env | `ppopp-dynamic-graph`, a clone of `dynamic-graph` made for this study so the Hornet-era environment stays untouched |
 | toolchain | nvcc 12.9.86, gcc 14.4.0 (conda-forge) |
 | GPU | device 6, NVIDIA RTX PRO 6000 Blackwell Server Edition, 97,887 MiB, 188 SMs |
@@ -52,18 +85,18 @@ The exact commands, which the script issues:
 
 ```bash
 # build
-docker exec -e CUDA_VISIBLE_DEVICES=6 lucid_burnell bash -lc '
+docker exec -e CUDA_VISIBLE_DEVICES=6 "$LANCE_CONTAINER" bash -lc '
   source /opt/conda/etc/profile.d/conda.sh && conda activate ppopp-dynamic-graph
-  cd /raid/jnke/time-series/dynamic_graphs/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
+  cd <repo>/dynamic_datastructure_baselines/LANCE/cpp/build
   cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
   ninja -j32 MOLT_INSERTION_BENCH HORNET_INSERTION_BENCH CUSTINGER_INSERTION_BENCH \
              FAIMGRAPH_INSERTION_BENCH GUNROCK_INSERTION_BENCH \
              GPMA_INSERTION_BENCH LPMA_INSERTION_BENCH'
 
 # one case
-docker exec -e CUDA_VISIBLE_DEVICES=6 lucid_burnell bash -lc '
+docker exec -e CUDA_VISIBLE_DEVICES=6 "$LANCE_CONTAINER" bash -lc '
   source /opt/conda/etc/profile.d/conda.sh && conda activate ppopp-dynamic-graph
-  cd /raid/jnke/time-series/dynamic_graphs/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
+  cd <repo>/dynamic_datastructure_baselines/LANCE/cpp/build
   export LD_PRELOAD=$PWD/libcugraph.so
   ./MOLT_INSERTION_BENCH --rmat_scale 24 --rmat_edge_factor 16 --pct 10 \
      --inline_low_degree 1 --partition 0 --iceberg 0 --sector 1'

@@ -101,15 +101,15 @@ its `used` is 8 B per edge against MOLT's 4. See README.md.
 |                   |   s22 |    s23 |    s24 |    s25 |     s26 |     s27 |
 |-------------------|-------|--------|--------|--------|---------|---------|
 | edges             | 64.2M | 129.3M | 260.4M | 523.6M | 1051.9M | 2111.6M |
-| cuGraphCSR        |    37 |     60 |    104 |    222 |     633 |    1040 |
-| MOLT              |   374 |    105 |    381 |    406 |    1791 |    2264 |
-| Hornet            |   434 |    861 |   1427 |   3583 |    5584 |   11590 |
-| cuStinger         |  1074 |   2481 |   4861 |   9359 |     n/a |     n/a |
-| faimGraph         |    19 |     28 |     39 |     67 |      89 |     241 |
-| Gunrock           |   317 |    363 |    876 |   1496 |     n/a |     n/a |
-| GPMA              |    85 |    189 |    260 |    516 |     n/a |     n/a |
-| LPMA              |   358 |    678 |   1267 |   2582 |     n/a |     n/a |
-| Gunrock (lf 0.40) |   232 |    481 |    754 |   1608 |    2968 |     n/a |
+| cuGraphCSR        |    43 |     60 |    104 |    222 |     633 |    1040 |
+| MOLT              |    85 |    105 |    381 |    406 |    1791 |    2264 |
+| Hornet            |   494 |    861 |   1427 |   3583 |    5584 |   11590 |
+| cuStinger         |   732 |   2481 |   4861 |   9359 |     n/a |     n/a |
+| faimGraph         |    23 |     28 |     39 |     67 |      89 |     241 |
+| Gunrock           |   177 |    363 |    876 |   1496 |     n/a |     n/a |
+| GPMA              |    75 |    189 |    260 |    516 |     n/a |     n/a |
+| LPMA              |   336 |    678 |   1267 |   2582 |     n/a |     n/a |
+| Gunrock (lf 0.40) |   202 |    481 |    754 |   1608 |    2968 |     n/a |
 | Gunrock (lf 0.50) |   n/a |    n/a |    n/a |    n/a |    2996 |     n/a |
 
 ## Why cells are n/a
@@ -132,11 +132,11 @@ Anything absent from both the tables above and this list was not attempted. cuSt
 
 |            |                       s22 |                       s23 |                       s24 |                       s25 |                       s26 |                       s27 |
 |------------|---------------------------|---------------------------|---------------------------|---------------------------|---------------------------|---------------------------|
-| cuGraphCSR | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log |
-| MOLT       | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log |
-| Hornet     | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                  gaps.log |
-| cuStinger  | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                       n/a |                       n/a |
-| faimGraph  | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                  gaps.log |
-| Gunrock    | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |   gunrock_load_factor.log |                       n/a |
-| GPMA       | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                       n/a |                       n/a |
-| LPMA       | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                       n/a |                       n/a |
+| cuGraphCSR | sweep_20260929_035250.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log |
+| MOLT       | sweep_20260929_035250.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log | sweep_20260928_115731.log |
+| Hornet     | sweep_20260929_035250.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                  gaps.log |
+| cuStinger  | sweep_20260929_035250.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                       n/a |                       n/a |
+| faimGraph  | sweep_20260929_035250.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                  gaps.log |
+| Gunrock    | sweep_20260929_035250.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |   gunrock_load_factor.log |                       n/a |
+| GPMA       | sweep_20260929_035250.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                       n/a |                       n/a |
+| LPMA       | sweep_20260929_035250.log | sweep_20260928_114925.log | sweep_20260928_114925.log | sweep_20260928_114925.log |                       n/a |                       n/a |

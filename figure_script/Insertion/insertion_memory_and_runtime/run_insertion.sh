@@ -17,10 +17,34 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-CONTAINER=lucid_burnell
-CONDA_ENV=ppopp-dynamic-graph
+# NOTE 2026-09-28: the container name and the build path were hard-coded and
+# are now taken from the environment and from this script's own location. The
+# name differs per machine, and the path was one specific checkout.
+# CONTAINER=<one specific machine's container name>
+# BUILD=/one/specific/checkout/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
+CONTAINER="${LANCE_CONTAINER:-}"
+if [ -z "${CONTAINER}" ]; then
+  echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
+  echo "  export LANCE_CONTAINER=my-container" >&2
+  exit 2
+fi
+CONDA_ENV="${LANCE_CONDA_ENV:-ppopp-dynamic-graph}"
+# A missing environment is not a soft failure. conda activate returns 0 for a
+# name that does not exist, so cmake and nvcc then resolve to nothing, the
+# build reports 127, and the benchmarks still run against whatever the bare
+# container provides and emit rows that look valid. Check it up front.
+if ! docker exec "${CONTAINER}" bash -lc \
+     "source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}" 2>/dev/null; then
+  echo "conda env '${CONDA_ENV}' not found in container '${CONTAINER}'." >&2
+  echo "create it from environment/ipdps_cuda-129_arch-x86_64.yaml, or set" >&2
+  echo "  export LANCE_CONDA_ENV=<your env>" >&2
+  exit 2
+fi
 DEVICE=6
-BUILD=/raid/jnke/time-series/dynamic_graphs/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
+# Three levels up from figure_script/<experiment>/<dir> is the repository
+# root. The container mounts that root at the identical path, so an absolute
+# path resolved here is valid inside as well.
+BUILD="$(cd "${HERE}/../../.." && pwd)/dynamic_datastructure_baselines/LANCE/cpp/build"
 
 SCALES="22 23 24 25 26 27"
 PCTS="0.1 1 10 20 40 80"

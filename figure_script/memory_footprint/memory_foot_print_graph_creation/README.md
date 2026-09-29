@@ -16,15 +16,35 @@ Gunrock is what the survey measures.
 ## Reproducing it
 
 ```bash
-cd /raid/jnke/time-series/dynamic_graphs/IPDPS/figure_script/memory_footprint/memory_foot_print_graph_creation
+cd figure_script/memory_footprint/memory_foot_print_graph_creation
 ./run_memory_footprint.sh                      # full sweep, s22..s27
 ./run_memory_footprint.sh --scales "22 24"     # a subset
+./run_memory_footprint.sh --device 0           # which GPU the sweep owns
+./run_memory_footprint.sh --baselines "MOLT"   # one structure instead of seven
 ./run_memory_footprint.sh --graphs /path/to/datasets   # real-world files
 ```
 
+A full sweep runs for hours. Start it detached and it survives a lost
+connection:
+
+```bash
+setsid nohup ./run_memory_footprint.sh --device 0 > /path/to/sweep.out 2>&1 </dev/null & disown
+```
+
 The script builds and runs everything, writes `logs/sweep_<timestamp>.log`,
-and then calls `make_tables.py` to regenerate `results/results.tsv` and
-`results/table.md`. Nothing in `results/` is written by hand.
+and then calls `make_tables.py` to regenerate `results/`. Nothing there is
+written by hand.
+
+`make_tables.py` can be re-run on its own at any time, since it only parses
+`logs/`. It writes `results.tsv`, which keeps every row from every log
+including superseded ones, and `resolved.tsv`, which holds the one row per
+cell the tables report. The figure reads only `resolved.tsv`, so it cannot
+disagree with the table:
+
+```bash
+python3 make_tables.py .
+python3 figures/plot_inflation.py
+```
 
 ### Environment
 
@@ -32,9 +52,9 @@ Everything runs inside the project container. Nothing here builds on the host.
 
 | | |
 |---|---|
-| container | `lucid_burnell`, full id `fcc093ab2aa67a8f2c22e1980dd12258acea1a18ba3c7a6d7a56c5dae9259a11` |
+| container | `condaforge/miniforge3:latest`; the name is yours, exported as `LANCE_CONTAINER` |
 | image | `condaforge/miniforge3:latest` |
-| mount | `/raid/jnke/time-series` at the identical path inside, so every path in this README is valid on both sides |
+| mount | the repository root at the identical path inside, so every path in this README is valid on both sides |
 | conda env | `ppopp-dynamic-graph`, a clone of `dynamic-graph` made for this study so the Hornet-era environment stays untouched |
 | toolchain | nvcc 12.9.86, gcc 14.4.0 (conda-forge) |
 | GPU | device 6, NVIDIA RTX PRO 6000 Blackwell Server Edition, 97,887 MiB, 188 SMs |
@@ -45,18 +65,18 @@ The exact commands, which the script issues:
 
 ```bash
 # configure and build
-docker exec -e CUDA_VISIBLE_DEVICES=6 lucid_burnell bash -lc '
+docker exec -e CUDA_VISIBLE_DEVICES=6 "$LANCE_CONTAINER" bash -lc '
   source /opt/conda/etc/profile.d/conda.sh && conda activate ppopp-dynamic-graph
-  cd /raid/jnke/time-series/dynamic_graphs/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
+  cd <repo>/dynamic_datastructure_baselines/LANCE/cpp/build
   cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
   ninja -j32 MOLT_FOOTPRINT_BENCH HORNET_FOOTPRINT_BENCH CUSTINGER_FOOTPRINT_BENCH \
              FAIMGRAPH_FOOTPRINT_BENCH GUNROCK_FOOTPRINT_BENCH \
              GPMA_FOOTPRINT_BENCH LPMA_FOOTPRINT_BENCH'
 
 # one case
-docker exec -e CUDA_VISIBLE_DEVICES=6 lucid_burnell bash -lc '
+docker exec -e CUDA_VISIBLE_DEVICES=6 "$LANCE_CONTAINER" bash -lc '
   source /opt/conda/etc/profile.d/conda.sh && conda activate ppopp-dynamic-graph
-  cd /raid/jnke/time-series/dynamic_graphs/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
+  cd <repo>/dynamic_datastructure_baselines/LANCE/cpp/build
   export LD_PRELOAD=$PWD/libcugraph.so
   ./MOLT_FOOTPRINT_BENCH --rmat_scale 24 --rmat_edge_factor 16'
 ```

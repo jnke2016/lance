@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-cd /raid/jnke/time-series/dynamic_graphs/IPDPS/figure_script/Insertion/insertion_memory_and_runtime
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # LANCE: every cell, the whole row was measured with skip_present=true.
 ./run_insertion.sh --baselines "MOLT"      --scales "22 23 24 25 26 27"
 # Gunrock: every cell, the whole row was measured with the presence probe on.
