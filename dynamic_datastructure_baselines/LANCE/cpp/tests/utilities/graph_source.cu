@@ -598,7 +598,10 @@ int64_t query_init(Source* src, QueryMix mix, QueryDraw draw, int64_t n_want, un
       auto const nv = static_cast<int64_t>(src->num_vertices);
       thrust::transform(
         policy, u_pick.begin(), u_pick.begin() + n_hits, pick.begin(), to_index_t{nv});
-      auto const* off  = src->d_offsets->data();
+      // Through device_csr, not src->d_offsets directly: the offsets are built
+      // on first use, and a baseline that takes the edge list and never asks
+      // for CSR reaches here with nothing built.
+      auto const* off  = device_csr(src).offsets;
       auto const* e_s  = src->srcs->data();
       auto const* e_d  = src->dsts->data();
       auto const* r    = u_edge.data();

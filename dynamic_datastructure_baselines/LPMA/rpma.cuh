@@ -44,14 +44,69 @@ const KEY_TYPE KEY_MAX = -2;
 const SIZE_TYPE SIZE_NONE = -1;
 const VALUE_TYPE VALUE_NONE = -1;
 
-const KEY_TYPE SRC_MASK = 0xFFFFFC0000000000;
-const KEY_TYPE SRC_SHIFT = 42;
-const KEY_TYPE DST_MASK = 0x000003FFFFF00000;
-const KEY_TYPE DST_SHIFT = 20;
-const KEY_TYPE TIME_MASK = 0x00000000000FFFFF;
-const KEY_TYPE DST_AND_TIME_MASK = 0x000003FFFFFFFFFF;
-const KEY_TYPE DST_AND_TIME_END = 0x000003FFFFEFFFFF;
-const SIZE_TYPE NBR_END = 0x003FFFFE;
+/* NOTE: WIDENED VERTEX FIELDS. The original widths are kept below and are
+ * still selectable through LPMA_WIDE_VERTEX_FIELDS, which defaults to on.
+ *
+ * Reason: the key is one 64-bit word split into a source field, a destination
+ * field and a timestamp field. As shipped the two vertex fields are 22 bits
+ * each, so the largest representable vertex id is 4,194,303 and the largest
+ * graph LPMA can hold is scale 22. Above that the shifts run off the end of
+ * the word, the destination field overlaps the source field, and two different
+ * edges share a key.
+ *
+ * MEASURED at scale 24: 965,266 of 1,048,576 point queries had ids that did
+ * not survive a round trip through the key, and the lookup bench reported 623
+ * absent edges as present. Every error was a false positive reached through a
+ * real edge's key, never a missed edge, which is the signature of aliasing
+ * rather than of lost data. At scale 22 the same run mangled 0 of 1,048,576
+ * and reported wrong=0. The insertion and scan studies run at scales 24
+ * through 27, so they were aliasing too.
+ *
+ * The widths below carry scale 27. The destination field is one bit wider
+ * than the source field because its top two values are not usable ids:
+ * NBR_END is the row wall get_nbrlist_kernel stops on, and the value above it
+ * would make a key of all ones, which is KEY_NONE.
+ *
+ * THE BITS COME OUT OF THE TIMESTAMP, which goes from 20 to 9. Nothing
+ * measured here uses it: every bench packs time 0 and passes thres 0 to
+ * update_rpma, so the (key & TIME_MASK) < thres tests never filter anything,
+ * and the scan's time range arrives in a separate constraint word rather than
+ * in the key. A study that needs more than 512 timestamps has to trade the
+ * vertex fields back.
+ *
+ * ORIGINAL:
+ *   const KEY_TYPE SRC_MASK = 0xFFFFFC0000000000;
+ *   const KEY_TYPE SRC_SHIFT = 42;
+ *   const KEY_TYPE DST_MASK = 0x000003FFFFF00000;
+ *   const KEY_TYPE DST_SHIFT = 20;
+ *   const KEY_TYPE TIME_MASK = 0x00000000000FFFFF;
+ *   const KEY_TYPE DST_AND_TIME_MASK = 0x000003FFFFFFFFFF;
+ *   const KEY_TYPE DST_AND_TIME_END = 0x000003FFFFEFFFFF;
+ *   const SIZE_TYPE NBR_END = 0x003FFFFE;
+ */
+#ifndef LPMA_WIDE_VERTEX_FIELDS
+#define LPMA_WIDE_VERTEX_FIELDS 1
+#endif
+
+#if LPMA_WIDE_VERTEX_FIELDS
+const int LPMA_SRC_BITS = 27;
+const int LPMA_DST_BITS = 28;
+#else
+const int LPMA_SRC_BITS = 22;
+const int LPMA_DST_BITS = 22;
+#endif
+const int LPMA_TIME_BITS = 64 - LPMA_SRC_BITS - LPMA_DST_BITS;
+
+// Derived, so the three fields always tile the word and the row wall always
+// sits at the top of the destination field.
+const KEY_TYPE DST_SHIFT = LPMA_TIME_BITS;
+const KEY_TYPE SRC_SHIFT = LPMA_TIME_BITS + LPMA_DST_BITS;
+const KEY_TYPE TIME_MASK = (KEY_TYPE(1) << LPMA_TIME_BITS) - 1;
+const KEY_TYPE DST_MASK = ((KEY_TYPE(1) << LPMA_DST_BITS) - 1) << DST_SHIFT;
+const KEY_TYPE SRC_MASK = ~(DST_MASK | TIME_MASK);
+const KEY_TYPE DST_AND_TIME_MASK = DST_MASK | TIME_MASK;
+const SIZE_TYPE NBR_END = (SIZE_TYPE(1) << LPMA_DST_BITS) - 2;
+const KEY_TYPE DST_AND_TIME_END = (KEY_TYPE(NBR_END) << DST_SHIFT) | TIME_MASK;
 
 const SIZE_TYPE WINDOW_LENGTH = 100000;
 
@@ -1623,7 +1678,14 @@ void show_rpma(RPMA &rpma) {
         for (int j = 0; j < size; ++j) {
 		if (j % rpma.segment_length == 0)
 			std::cout << "\tseg " << j / rpma.segment_length << std::endl;
-            std::cout << " \t " << j << " \t " << (h_keys[j]>>SRC_SHIFT)<<"  to  " <<((h_keys[j]<<22)>>SRC_SHIFT)<<"  || " << " \t " << h_values[j] << std::endl;
+            // NOTE: MODIFIED, the only place a field width was written out as
+            // a literal rather than taken from the masks. The original got
+            // the destination by shifting the source field off the top and
+            // back down, which needs 64 - SRC_SHIFT to equal DST_SHIFT, true
+            // only at the original 22/22/20 widths.
+            // ORIGINAL:
+            //   std::cout << " \t " << j << " \t " << (h_keys[j]>>SRC_SHIFT)<<"  to  " <<((h_keys[j]<<22)>>SRC_SHIFT)<<"  || " << " \t " << h_values[j] << std::endl;
+            std::cout << " \t " << j << " \t " << (h_keys[j]>>SRC_SHIFT)<<"  to  " <<((h_keys[j] & DST_MASK)>>DST_SHIFT)<<"  || " << " \t " << h_values[j] << std::endl;
         }
 	std::cout << std::endl;
         delete []h_keys;

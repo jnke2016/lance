@@ -5,26 +5,28 @@
  * Point lookup through an insertion pipeline, for LPMA. See lookup_report.h
  * for the protocol and the output contract.
  *
- * LPMA IS THE ONLY BASELINE BESIDES LANCE WITH A SHIPPED EDGE QUERY, and it is
- * fused into the update path rather than standing alone. update_rpma takes an
- * `edgequery` array and an `edgequery_flag` array beside its update batch
- * (rpma.cuh:1797) and hands both to locate_leaf_batch_mixed. Inside
- * locate_leaf_kernel_mixed, threads [0, update_size) service updates and
- * threads [update_size, update_size + edgequery_size) service queries: a
- * query thread walks the levels and, on the level whose lane holds the key,
- * sets edgequery_flag[i - update_size] = 1. The flag array is the answer,
- * one entry per query.
+ * LPMA SHIPS AN EDGE QUERY, BUT IT DOES NOT ANSWER THIS QUESTION. update_rpma
+ * takes an `edgequery` array and an `edgequery_flag` array beside its update
+ * batch (rpma.cuh:1797) and hands both to locate_leaf_batch_mixed. Inside
+ * locate_leaf_kernel_mixed the query branch descends the levels and then does
+ * this (rpma.cuh:424):
  *
- * WE CALL locate_leaf_batch_mixed DIRECTLY, WITH update_size = 0, rather than
- * update_rpma. That is LPMA's own host function launching LPMA's own kernel,
- * and it is both the cleaner and the cheaper measurement: going through
- * update_rpma would add a thrust::sort_by_key of the update batch, an
- * update_nodes allocation, compact_insertions, compress_insertions_by_node
- * and several device syncs, all of which are insertion scaffolding LPMA would
- * not run to answer a query. The sort in particular sorts update_keys and
- * never touches edgequery, so it is irrelevant to the query path. The kernel
- * grid is sized by update_size + edgequery_size, so with no updates it is
- * sized by the queries alone.
+ *     if (key > block_key_ptrs[idx][lane + l]) { ++idx; lane = ...; }
+ *     else { edgequery_flag[i - update_size] = 1; break; }
+ *
+ * The flag is set when the key is NOT GREATER than the largest live key of the
+ * segment it reached, which is a test that the key falls inside that segment's
+ * range. It never compares the key against the keys in the segment. So it
+ * answers "could this segment hold the key", not "is this edge present", and
+ * it is the same test for a key that is there and a key that is not.
+ *
+ * SO THE DESCENT IS LPMA'S AND THE COMPARISON IS ADDED. lookup_kernel below
+ * is locate_leaf_kernel_mixed's query branch, unchanged, followed by a scan of
+ * the segment it lands on for a key equal to the query. That is the same shape
+ * gpma_lookup_bench.cu uses on GPMA, whose shipped code has no query at all:
+ * the baseline's own descent, then an equality test. The descent is the part
+ * that is LPMA's design; the equality test is one comparison per slot of a
+ * segment that the descent has already brought into cache.
  *
  * THE INSERTIONS STILL GO THROUGH update_rpma, unchanged, so the pipeline the
  * queries are measured against is the one the insertion study measures. The
@@ -51,10 +53,77 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 namespace {
+
+// LPMA's descent, then an equality test on the segment it reaches. The
+// descent is copied from locate_leaf_kernel_mixed's query branch
+// (rpma.cuh:404-432) including the binary search for the last live slot of a
+// segment; what follows the descent is the comparison that branch omits.
+__global__ void lookup_kernel(KEY_PTR* levels_key,
+                              VALUE_PTR* levels_value,
+                              SIZE_TYPE seg_length,
+                              SIZE_TYPE tree_height,
+                              KEY_TYPE const* q,
+                              VALUE_TYPE* flag,
+                              int64_t n)
+{
+  auto const stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    auto const key = q[i];
+
+    SIZE_TYPE idx = 0, lane = 0;
+    while (idx < tree_height && KEY_NONE != levels_key[idx][lane]) {
+      if (levels_key[idx][lane] > key) {
+        ++idx;
+        lane <<= 1;
+        continue;
+      }
+
+      SIZE_TYPE l = 0, r = seg_length - 1;
+      while (l < r) {
+        SIZE_TYPE mid = (l + r + 1) >> 1;
+        if (levels_key[idx][lane + mid] == KEY_NONE) {
+          r = mid - 1;
+        } else {
+          l = mid;
+        }
+      }
+
+      if (key > levels_key[idx][lane + l]) {
+        ++idx;
+        lane = (lane << 1) + seg_length;
+      } else {
+        break;
+      }
+    }
+
+    // THE PART THE SHIPPED QUERY LEAVES OUT. The descent has narrowed the key
+    // to one segment; present means a slot of that segment holds it. A slot
+    // holding the key with VALUE_NONE is a deleted entry, so absent.
+    //
+    // THE LEVELS RUN 0 TO tree_height INCLUSIVE, so idx == tree_height is a
+    // real level and not the end of them. alloc_or_del_levels fills
+    // levels_key_ptr_array[i] for i up to and including the new height
+    // (rpma.cuh:1637), show_rpma walks the same closed range, and the slot
+    // count LPMA itself uses is (seg_length << (tree_height + 1)) - seg_length
+    // (rpma.cuh:1542), which is the sum of seg_length << i over that same
+    // closed range. The descent loop stops at idx == tree_height because it
+    // has arrived, so guarding the comparison with idx < tree_height threw
+    // away the largest level and with it nearly half of every query set.
+    VALUE_TYPE hit = 0;
+    for (SIZE_TYPE k = 0; k < seg_length; ++k) {
+      if (levels_key[idx][lane + k] == key) {
+        hit = (levels_value[idx][lane + k] != VALUE_NONE) ? 1 : 0;
+        break;
+      }
+    }
+    flag[i] = hit;
+  }
+}
 
 __global__ void pack_kernel(int32_t const* srcs,
                             int32_t const* dsts,
@@ -136,7 +205,7 @@ int main(int argc, char** argv)
 
   char note[176];
   std::snprintf(note, sizeof(note),
-                "queries=%lld segment_length=%d tree_height=%d locate_leaf_batch_mixed",
+                "queries=%lld segment_length=%d tree_height=%d lpma_descent_plus_equality",
                 static_cast<long long>(n_q),
                 static_cast<int>(rpma.segment_length),
                 static_cast<int>(rpma.tree_height));
@@ -169,18 +238,14 @@ int main(int argc, char** argv)
       cudaDeviceSynchronize();
     };
     auto const run = [&]() {
-      // update_size = 0, so every thread of the launch services a query.
-      locate_leaf_batch_mixed(RAW_PTR(rpma.levels_key_ptr_array),
-                              RAW_PTR(rpma.levels_value_ptr_array),
-                              rpma.segment_length,
-                              rpma.tree_height,
-                              RAW_PTR(q_keys),   // update_keys, unused
-                              nullptr,           // update_values, unused
-                              0,                 // update_size
-                              RAW_PTR(q_keys),
-                              RAW_PTR(q_flag),
-                              static_cast<SIZE_TYPE>(n_q),
-                              RAW_PTR(leaf));
+      lookup_kernel<<<1024, 256>>>(RAW_PTR(rpma.levels_key_ptr_array),
+                                   RAW_PTR(rpma.levels_value_ptr_array),
+                                   rpma.segment_length,
+                                   rpma.tree_height,
+                                   RAW_PTR(q_keys),
+                                   RAW_PTR(q_flag),
+                                   n_q);
+      cudaDeviceSynchronize();
     };
 
     // ONE UNTIMED PASS FIRST; see lookup_report.h.

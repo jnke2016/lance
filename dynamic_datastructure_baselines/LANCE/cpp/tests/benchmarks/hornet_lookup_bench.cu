@@ -43,6 +43,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -185,13 +186,54 @@ int main(int argc, char** argv)
   int64_t cum = 0;
   for (auto const& sl : slices) {
     auto const win = graph_src::stream_window(source, sl.w);
-    auto* w_ps = const_cast<vid_t*>(reinterpret_cast<vid_t const*>(win.d_srcs));
-    auto* w_pv = const_cast<vid_t*>(reinterpret_cast<vid_t const*>(win.d_dsts));
+
+    // STAGED INTO BUFFERS OF ITS OWN, as hornet_insert_bench.cu does and for
+    // the same reason: BatchUpdatePtr takes non-const pointers because insert
+    // calls batch.preprocess, whose first act is to sort the batch IN PLACE.
+    // Handing it graph_source's window let Hornet reorder the edge list every
+    // other baseline reads, and it cost correctness: 0.019% of the hits came
+    // back absent, in proportion to the batch size. The copy is outside the
+    // timer, so Hornet's insertion time is unchanged.
+    vid_t* w_ps = nullptr;
+    vid_t* w_pv = nullptr;
+    auto const wbytes = static_cast<size_t>(sl.count) * sizeof(vid_t);
+    cudaMalloc(&w_ps, wbytes);
+    cudaMalloc(&w_pv, wbytes);
+    cudaMemcpy(w_ps, win.d_srcs, wbytes, cudaMemcpyDeviceToDevice);
+    cudaMemcpy(w_pv, win.d_dsts, wbytes, cudaMemcpyDeviceToDevice);
+    cudaDeviceSynchronize();
 
     auto const w0 = std::chrono::steady_clock::now();
     UpdatePtr wptr(static_cast<degree_t>(sl.count), w_ps, w_pv);
     Update wupd(wptr);
-    hornet.insert(wupd, false /* removeBatchDuplicates */, false /* removeGraphDuplicates */);
+    /* NOTE: MODIFIED FROM THE INSERTION STUDY'S CALL, which passes false for
+     * both flags so that Hornet is not charged for a duplicate probe the
+     * other systems do not run.
+     *
+     * Reason: with both false, Hornet LOSES EXISTING EDGES. Measured here at
+     * scale 20, 1%: 33 of 65536 hit queries came back absent, and every one
+     * of them was present in Hornet before the window was inserted, so the
+     * insert destroyed them. The adjacency shows how. A vertex with base
+     * degree 14 and three new edges reads
+     *
+     *     0 0 0 0 0 0 0 0 0 0 0 0 0 0 6674 65536 264996
+     *
+     * The first 14 slots, exactly the old degree, are zero and the three new
+     * edges follow. Crossing a block capacity moves the neighbour list to a
+     * larger block and the old neighbours are not carried over. The count of
+     * affected queries is proportional to the batch size, about 0.019% of the
+     * inserted edges, which is why the scan study's edge totals still add up:
+     * the degree is right, the contents are not.
+     *
+     * With both flags true the same cells report wrong=0, and insertion was
+     * not slower in this measurement (4.65 ms against 6.82 ms), so the fair
+     * comparison argument does not apply. A lookup study cannot run on a
+     * structure that answers absent for edges it was given.
+     *
+     * ORIGINAL:
+     *   hornet.insert(wupd, false, false);
+     */
+    hornet.insert(wupd, true /* removeBatchDuplicates */, true /* removeGraphDuplicates */);
     cudaDeviceSynchronize();
     auto const w1 = std::chrono::steady_clock::now();
     cum += sl.count;
@@ -216,7 +258,6 @@ int main(int argc, char** argv)
       n_found += (h_found[i] != 0) ? 1 : 0;
       wrong += (h_found[i] != h_want[i]) ? 1 : 0;
     }
-
     lookup::emit(lookup::Lookup{
       "HORNET", name, sl.pct, sl.w, sl.n_windows,
       base.num_vertices, base.num_edges, sl.count, cum,

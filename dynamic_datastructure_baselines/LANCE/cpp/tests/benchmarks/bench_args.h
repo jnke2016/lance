@@ -121,6 +121,49 @@ struct Args {
   //   level   one thread per level, four lanes per query
   char const* lookup_mode{"all"};
 
+  // PageRank benchmarks only, and the three are not equivalent knobs.
+  //
+  // Each baseline runs the PageRank its own authors wrote, and they do not
+  // agree on what convergence means: an L1 change over the whole vector, a
+  // count of vertices whose rank moved by more than a relative amount, an L2
+  // distance between successive L2-normalised vectors, or no test at all. So
+  // `pr_threshold` has no shared unit and defaults to a sentinel meaning
+  // "leave this baseline's shipped constant alone". Setting it overrides that
+  // constant in whatever unit the baseline measures, which is useful for
+  // bisecting one baseline and meaningless applied across all of them.
+  //
+  // `pr_delta` and `pr_max_iter` do carry across, and the runner pins both.
+  // Iteration counts still differ, since the stop rules differ, which is why
+  // the report prints `iters` next to the time.
+  double pr_delta{0.85};
+  static constexpr double pr_shipped{-1.0};
+  double pr_threshold{pr_shipped};
+  int pr_max_iter{50};
+
+  // LANCE PageRank only: how many threads share a bucket in the edge walk.
+  // Same shape as --lookup_mode, one row per mode, and for the same reason:
+  // molt_prims.cuh says a static graph is dense multi-leaf buckets while a
+  // mutated one is mostly small blocks and tombstones, and this study walks
+  // the mutated case. thread and warp, not sector.
+  //
+  //   thread  one thread owns the whole bucket, 32 independent loads per warp
+  //   warp    32 lanes on one bucket, whose 128 B coalesce into one request
+  char const* pr_grain{"all"};
+
+  // LANCE triangle count only: which probe answers the intersection. Same
+  // shape as --lookup_mode, one row per mode, and the same three modes,
+  // because the intersection IS a lookup — it asks whether w is a neighbour
+  // of v, once per admitted candidate. The reason it is a runtime choice and
+  // not a constant is that a triangle count makes those queries in a
+  // different pattern from a lookup batch: they arrive grouped by base edge
+  // rather than as an independent stream, and they are overwhelmingly
+  // misses. Which decomposition wins under that pattern is a measurement.
+  //
+  //   thread  one thread per work item, 32 independent probes per warp
+  //   warp    one warp per work item, 32 lanes on a single bucket compare
+  //   level   four lanes per probe, so a warp holds eight of them
+  //   all     run each and emit a row per mode
+  char const* tc_lookup{"all"};
 };
 
 inline Args parse(int argc, char** argv)
@@ -173,9 +216,26 @@ inline Args parse(int argc, char** argv)
       a.windows = std::atoi(argv[++i]);
     } else if (eq("--scan_work") && i + 1 < argc) {
       a.scan_work = std::atoi(argv[++i]) != 0;
+    } else if (eq("--pr_delta")) {
+      a.pr_delta = std::atof(val());
+    } else if (eq("--pr_threshold")) {
+      a.pr_threshold = std::atof(val());
+    } else if (eq("--pr_max_iter")) {
+      a.pr_max_iter = std::atoi(val());
+    } else if (eq("--pr_grain")) {
+      a.pr_grain = val();
+    } else if (eq("--tc_lookup")) {
+      a.tc_lookup = val();
     }
   }
   return a;
+}
+
+/// The stop constant to use: the one on the command line if there is one,
+/// otherwise the one this baseline ships.
+inline double pr_threshold_or(Args const& a, double shipped)
+{
+  return a.pr_threshold < 0.0 ? shipped : a.pr_threshold;
 }
 
 }  // namespace bench

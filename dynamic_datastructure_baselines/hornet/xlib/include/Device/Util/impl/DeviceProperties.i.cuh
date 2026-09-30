@@ -71,6 +71,7 @@ struct DeviceProp {
  * Blackwell Server Edition used here. No entry is added for any other
  * architecture, because we have not measured one; the insertion target is
  * therefore built for compute capability 120 alone.
+ *
  */
 template<>
 struct DeviceProp<1200> {
@@ -271,6 +272,31 @@ int DeviceProperty::smem_per_warp(int block_size) noexcept {
            (block_size / xlib::WARP_SIZE);
 }
 
+// CHANGED, NOT IN THE ORIGINAL: the final division now mirrors the device-side
+// formula exactly, per thread and then back up, rather than per block.
+//
+// Every caller of this uses the result as the number of items one block of a
+// binarySearchLB kernel will consume, and sizes the grid by it. The kernel
+// itself does not call this; it calls the compile-time twin,
+// xlib::smem_per_block<T, BLOCK_SIZE>(), which divides per THREAD and
+// multiplies back by the block size, and so truncates:
+//
+//   device   ((SM_smem/blocks)/B)/sizeof(T)*B
+//   host     (SM_smem/blocks)/sizeof(T)            <- before this change
+//
+// The two agree on every architecture in the table above, which is why
+// upstream never had to care. They do not agree on the 100 KiB per SM this
+// GPU reports: the host said 12800/4 = 3200 items per block while each block
+// consumed (12800/256)/4*256 = 3072, so the grid was sized 4% short and the
+// tail of every block's share was silently never processed.
+//
+// In appendBatchEdgesKernel that means 4% of an inserted batch is never
+// written into the adjacency. It cannot be caught by counting: the degrees
+// are set in buildReallocateVerticesQueue before the append runs, so they and
+// the total edge count stay exactly right while the unwritten slots keep
+// whatever the freshly allocated edge block happened to hold. The same
+// mismatch hits move_adjacency_lists_kernel, which is why the damage also
+// accumulates across batches rather than staying in the newest one.
 template<typename T>
 int DeviceProperty::smem_per_block(int block_size) noexcept {
     assert(block_size >= 0 && block_size < MAX_BLOCK_SIZE &&
@@ -282,7 +308,7 @@ int DeviceProperty::smem_per_block(int block_size) noexcept {
     int actual_blocks  = std::min(max_blocks, num_blocks);
     int smem_per_block = std::min(SM_smem / actual_blocks,
                                    static_cast<int>(MAX_BLOCK_SMEM));
-    return smem_per_block / sizeof(T);
+    return ((smem_per_block / block_size) / sizeof(T)) * block_size;
 }
 
 //------------------------------------------------------------------------------

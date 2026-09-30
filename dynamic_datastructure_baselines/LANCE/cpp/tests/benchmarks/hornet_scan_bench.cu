@@ -39,6 +39,9 @@
 #include <thrust/iterator/zip_iterator.h>
 #include <thrust/equal.h>
 #include <thrust/fill.h>
+#include <thrust/functional.h>
+#include <thrust/inner_product.h>
+#include <thrust/sort.h>
 #include <thrust/reduce.h>
 #include <thrust/scan.h>
 #include <thrust/sort.h>
@@ -138,6 +141,27 @@ struct WalkSink {
 };
 
 // The widest thread index the balancer launches, taken before the slot array
+// EVERY EDGE THE STRUCTURE HOLDS, packed the way `given` is, so the two
+// multisets can be compared. Untimed, and not part of the sink.
+//
+// A count cannot stand in for this, and an earlier version of this file left
+// `verified` at -1 on the grounds that Hornet exposes no key buffer to compare.
+// That was the one baseline here not checked against its input, and it was the
+// one with something to find: a host/device disagreement in xlib's shared
+// memory sizing left 4% of every inserted batch never written, while the
+// degrees and the total edge count stayed exactly right. See the note on
+// DeviceProperty::smem_per_block in xlib's DeviceProperties.i.cuh.
+struct TakePairs {
+  uint64_t* out;
+  unsigned long long* cursor;
+  OPERATOR(Vertex& v, Edge& e)
+  {
+    auto const at = atomicAdd(cursor, 1ull);
+    out[at]       = (static_cast<uint64_t>(static_cast<uint32_t>(v.id())) << 32) |
+              static_cast<uint64_t>(static_cast<uint32_t>(e.dst_id()));
+  }
+};
+
 // is allocated. Untimed, and the only reason the sink can drop its mask.
 struct GridProbe {
   uint32_t* hi;
@@ -261,10 +285,37 @@ int main(int argc, char** argv)
     auto const scanned = static_cast<int64_t>(
       thrust::reduce(cnt.begin(), cnt.end(), uint64_t{0}));
 
-    int verified = -1;  // no key buffer to compare; the count check stands
+    // Both checks, not just the count.
+    int verified   = -1;
+    int64_t bad    = 0;
+    size_t written = 0;
+    if (args.verify) {
+      thrust::device_vector<uint64_t> got(given.size(), 0ull);
+      thrust::device_vector<unsigned long long> cursor(1, 0ull);
+      forAllEdges(hornet,
+                  TakePairs{thrust::raw_pointer_cast(got.data()),
+                            thrust::raw_pointer_cast(cursor.data())},
+                  lb);
+      cudaDeviceSynchronize();
+      written = static_cast<size_t>(cursor[0]);
+
+      thrust::device_vector<uint64_t> want = given;
+      thrust::sort(got.begin(), got.end());
+      thrust::sort(want.begin(), want.end());
+      bad = static_cast<int64_t>(want.size()) -
+            static_cast<int64_t>(thrust::inner_product(
+              got.begin(), got.end(), want.begin(), size_t{0},
+              thrust::plus<size_t>(), thrust::equal_to<uint64_t>()));
+      verified = (written == given.size() && bad == 0) ? 1 : 0;
+    }
 
     char note[96];
-    std::snprintf(note, sizeof(note), "dynamic max_tid=%zu slots=%zu", max_tid, n_slots);
+    if (verified == 0) {
+      std::snprintf(note, sizeof(note), "dynamic misplaced=%lld of %zu", (long long)bad,
+                    given.size());
+    } else {
+      std::snprintf(note, sizeof(note), "dynamic max_tid=%zu slots=%zu", max_tid, n_slots);
+    }
 
     scanning::emit(scanning::Scan{
       "Hornet", name, sl.pct, sl.w, sl.n_windows,

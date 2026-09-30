@@ -36,9 +36,9 @@ parses `logs/`.
 ## Why this is not the scan study with a different kernel
 
 A scan is one operation every structure supports the same way. A point query
-is not. Three of these systems answer it with a bounded probe, two by
-descending a sorted structure, and two only by walking a neighbour list, so
-the number alone is not a comparison. Every row therefore carries a
+is not. Two of these systems answer it with a bounded probe, two by descending
+a sorted structure, and three only by walking a neighbour list, so the number
+alone is not a comparison. Every row therefore carries a
 `mechanism`, and the tables print it.
 
 | mechanism | baselines | cost in the degree d |
@@ -53,28 +53,29 @@ For cuSTINGER it is a choice, because it does ship one; see below.
 
 ### Whose code is being timed
 
-Three of the seven ship a point query. The other four do not, so the kernel
-timed for them was written for this study, and that has to travel with the
-numbers.
+Two of the seven ship a point query that answers the question. LPMA ships one
+that does not answer it, for the reason set out below. The other four ship
+nothing, so the kernel timed for them was written for this study, and that has
+to travel with the numbers.
 
 | baseline | what the timer brackets | whose code |
 |---|---|---|
 | LANCE | `molt_lookup_edges` | its own, one call returning a byte per query |
 | faimGraph | `d_resolveQueries` | its own, `EdgeQuery.cuh` |
-| LPMA | `locate_leaf_batch_mixed`, `update_size = 0` | its own, `rpma.cuh` |
+| LPMA | our kernel | LPMA's descent from `locate_leaf_kernel_mixed`, equality test added |
 | GPMA | our kernel | replicates `locate_leaf_kernel` + `handle_del_mod`, write removed |
 | Gunrock | our kernel | replicates `search_table`, context indexed per vertex |
 | Hornet | our kernel | a linear scan of `neighbor_ptr()`; no original exists |
 | cuSTINGER | our kernel | a linear scan of `getAdj()[v]->dst`; no original exists |
 
-GPMA's and Gunrock's are faithful replications of code those systems do ship,
-so the mechanism is theirs even though the kernel is ours. Hornet's and
-cuSTINGER's have no original to replicate, because neither ships anything that
-answers whether an edge is present.
+LPMA's, GPMA's and Gunrock's are their systems' own traversals, so the
+mechanism is theirs even though the kernel is ours. Hornet's and cuSTINGER's
+have no original to replicate, because neither ships anything that answers
+whether an edge is present.
 
-**That split is itself a result.** Three of seven support the operation at all,
+**That split is itself a result.** Two of seven answer the operation at all,
 and only LANCE answers it as a single call whose return value is the answer.
-For the remaining four, a reader should attribute the timing to the mechanism
+For the remaining five, a reader should attribute the timing to the mechanism
 rather than to an implementation the authors tuned.
 
 **LANCE's probe is its own code**, `molt_lookup_edges` in `molt_probe.cuh`.
@@ -163,28 +164,85 @@ baseline receives, and LANCE answers them in the order they were drawn. The
 sort and the encoding are preparation for a fixed query set, done once rather
 than per window, so they sit outside `index_ms` as well.
 
-**LPMA ships an edge query, and it is fused into the update path.** This is the
-one baseline besides LANCE with a shipped point query. `update_rpma` takes an
-`edgequery` array and an `edgequery_flag` array beside its update batch
-(`rpma.cuh:1797`) and hands both to `locate_leaf_batch_mixed`. Inside
-`locate_leaf_kernel_mixed`, threads `[0, update_size)` service updates and
-threads `[update_size, update_size + edgequery_size)` service queries; a query
-thread walks the levels and sets `edgequery_flag[i - update_size] = 1` on the
-level whose lane holds the key. That flag array is the answer.
+### LPMA ships an edge query, and it does not answer this question
 
-We call `locate_leaf_batch_mixed` **directly with `update_size = 0`** rather
-than going through `update_rpma`. It is LPMA's own host function launching
-LPMA's own kernel, and it is both cleaner and cheaper: `update_rpma` would add
-a `thrust::sort_by_key`, an `update_nodes` allocation, `compact_insertions`,
-`compress_insertions_by_node` and several device syncs, none of which LPMA
-would run to answer a query. That sort also sorts `update_keys` and never
-touches `edgequery`, so it is irrelevant to the query path; its purpose is to
-group updates destined for the same segment, as step 1 of GPMA's
-`update_gpma` does. Insertions still go through `update_rpma` unchanged, so
-the pipeline the queries are measured against is the one the insertion study
-measures.
+`update_rpma` takes an `edgequery` array and an `edgequery_flag` array beside
+its update batch (`rpma.cuh:1797`) and hands both to
+`locate_leaf_batch_mixed`. Inside `locate_leaf_kernel_mixed`, threads
+`[0, update_size)` service updates and threads
+`[update_size, update_size + edgequery_size)` service queries. A query thread
+descends the levels and then does this (`rpma.cuh:424`):
 
-**GPMA's search is its own routine with the write removed.**
+```
+if (key > block_key_ptrs[idx][lane + l]) { ++idx; lane = ...; }
+else { edgequery_flag[i - update_size] = 1; break; }
+```
+
+`l` is the last live slot of the segment the descent reached, found by the
+binary search just above. The flag is set when the key is **not greater** than
+that slot, which tests whether the key falls inside the segment's range. It
+never compares the key against the keys in the segment, so it answers "could
+this segment hold the key" rather than "is this edge present", and it gives
+the same answer for a key that is there and a key that is not.
+
+**So the descent is LPMA's and the comparison is added.** `lookup_kernel` in
+`lpma_lookup_bench.cu` is `locate_leaf_kernel_mixed`'s query branch unchanged,
+including the binary search for the segment's last live slot, followed by a
+scan of the segment it lands on for a key equal to the query. That is the same
+shape used on GPMA, whose shipped code has no query at all: the baseline's own
+descent, then an equality test. The descent is the part that is LPMA's design,
+and the equality test is one comparison per slot of a segment the descent has
+already brought into cache.
+
+The levels run `0` to `tree_height` **inclusive**, which is how far the scan
+has to be willing to look. `alloc_or_del_levels` fills
+`levels_key_ptr_array[i]` for every `i` up to and including the new height
+(`rpma.cuh:1637`), and the slot count LPMA itself uses is
+`(seg_length << (tree_height + 1)) - seg_length` (`rpma.cuh:1542`), which is
+the sum of `seg_length << i` over that same closed range. The descent loop
+stops at `idx == tree_height` because it has arrived, not because it has run
+out of levels.
+
+**One optimisation was deliberately not copied.** `locate_leaf_kernel_mixed`
+stages its top five levels into shared memory with a `memcpy` by thread 0 of
+every block. That would help a lookup batch too, since every thread descends
+the same top levels, but it is a tuning of LPMA's batch path rather than part
+of the structure, and adding it would measure a tuned LPMA against untuned
+baselines.
+
+Insertions still go through `update_rpma` unchanged, so the pipeline the
+queries are measured against is the one the insertion study measures. The
+throwaway query buffers `update_rpma` requires are passed empty, exactly as
+`lpma_scan_bench.cu` passes them.
+
+### LPMA's key was widened, because as shipped it cannot hold these graphs
+
+The key is one 64-bit word split into a source field, a destination field and
+a timestamp (`rpma.cuh:47-54`). As shipped the two vertex fields are 22 bits
+each, so the largest vertex id LPMA can represent is 4,194,303 and the largest
+graph it can hold is scale 22. Above that the shifts run off the end of the
+word, the destination field overlaps the source field, and two different edges
+share a key. At scale 24, 965,266 of 1,048,576 queries had ids that did not
+survive a round trip through the key.
+
+`LPMA_WIDE_VERTEX_FIELDS`, on by default, derives the layout from two field
+widths instead: 27 bits of source and 28 of destination, which carries scale
+27. The destination field is a bit wider because its top two values are not
+usable ids, `NBR_END` being the row wall `get_nbrlist_kernel` stops on and the
+value above it making a key of all ones, which is `KEY_NONE`. The bits come
+out of the timestamp, which goes from 20 to 9 and which nothing in these
+studies reads: every bench packs time 0 and passes `thres` 0 to `update_rpma`,
+so the `(key & TIME_MASK) < thres` filters never fire, and the scan's time
+range arrives in a separate constraint word rather than in the key. Setting
+the flag to 0 restores the shipped widths, and the shipped constants are kept
+beside the new ones.
+
+This is the only change to a baseline's data layout in the study, and it
+applies to LPMA's insertion, scan and footprint rows as much as to its lookup
+rows.
+
+### GPMA's search is its own routine with the write removed
+
 `locate_leaf_kernel` is how insertion finds where a key belongs, and it is a
 lookup: a `tree_height` bit-descent, `keys[prefix | current_bit] <= key`,
 landing on a segment, after which `handle_del_mod` scans `seg_length` slots
@@ -196,13 +254,6 @@ which in GPMA is `0xFFFF...F` and therefore the maximum, so a segment's tail
 sorts above the next segment's head and the array is not globally ordered. A
 plain binary search over the capacity is invalid. The cost is the descent plus
 a segment scan.
-
-**One optimisation was deliberately not copied.** LPMA's `locate_leaf_kernel`
-stages its top five levels into shared memory with a `memcpy` by thread 0 of
-every block. That would help a lookup batch too, since every thread descends
-the same top levels, but it is a tuning of LPMA's batch path rather than part
-of the structure, and adding it would measure a tuned LPMA against untuned
-baselines.
 
 ### Hornet scans, and there is no sorted variant to run
 

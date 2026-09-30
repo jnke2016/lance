@@ -14,6 +14,21 @@ repeat. Only what is specific to scanning is documented here.
 
 ## Reproducing it
 
+Nothing is built or run on the host. `run_scan.sh` drives everything through
+`docker exec`, and the two names it needs are at the top of the script:
+
+| | |
+|---|---|
+| container | `lucid_burnell` |
+| conda env | `ppopp-dynamic-graph` |
+
+To compile or run anything here by hand, use the same pair:
+
+```bash
+docker exec lucid_burnell bash -lc \
+  'source /opt/conda/etc/profile.d/conda.sh && conda activate ppopp-dynamic-graph && ...'
+```
+
 ```bash
 cd figure_script/scan/scan_after_insertion
 ./run_scan.sh                          # scales 24 and 25, the full ladder
@@ -24,14 +39,15 @@ cd figure_script/scan/scan_after_insertion
 ./run_scan.sh --verify                 # add the untimed edge-list check
 ```
 
-The script builds the seven binaries, runs the four GPU groups side by side,
+The script builds the seven binaries, runs the six GPU groups side by side,
 writes one log per baseline, scale and percentage into `logs/`, then calls
 `collect.py` to regenerate `results/`. Nothing in `results/` is written by
 hand, and `collect.py` can be re-run on its own since it only parses `logs/`.
 
-The groups are pinned so the four run concurrently without sharing a device:
-LANCE and Hornet on GPU 0, GPMA and LPMA on 1, faimGraph on 2, cuSTINGER and
-Gunrock on 3.
+The groups are pinned so they run concurrently without sharing a device: GPMA
+and LPMA together on GPU 0, then cuSTINGER on 1, Gunrock on 2, faimGraph on 3,
+LANCE on 4 and Hornet on 5. Each group warms its device with a throwaway run
+before the first timed cell.
 
 ---
 

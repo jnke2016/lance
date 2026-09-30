@@ -132,11 +132,17 @@ __global__ void search_table_per_vertex(ContextT* ctx,
     VertexT const v = seg_major[seg];
     if (v >= nv) { continue; }
 
-    // Uniform across the warp, which is what searchKey requires. Copied
-    // rather than referenced because searchKey is non-const; the copy
-    // constructor takes a non-const reference (cmap_class.cuh:37), which is
-    // why ctx is not a pointer to const.
-    ContextT h = ctx[v];
+    // BOUND, NOT COPIED. insertWarpEdges calls
+    // hashContexts[cur_src].insertPair(...) on the array element itself, and
+    // the probe is done the same way.
+    //
+    // A local copy does not work: the copy constructor at cmap_class.cuh:37
+    // ends with `global_allocator_ctx_ = rhs.getAllocatorContext()`, and that
+    // assignment kills the warp in device code. It reported no launch error
+    // and no result, so every query came back absent. searchKey still needs
+    // the context uniform across the warp, and it is, because the warp owns
+    // one segment and a segment is one major.
+    ContextT& h = ctx[v];
 
     auto const lo = seg_begin[seg];
     auto const hi = seg_end[seg];
@@ -332,6 +338,10 @@ int main(int argc, char** argv)
     // ONE UNTIMED PASS FIRST; see lookup_report.h.
     clear();
     run();
+    if (auto const e = cudaGetLastError(); e != cudaSuccess) {
+      std::fprintf(stderr, "search_table_per_vertex: %s\n", cudaGetErrorString(e));
+      return 1;
+    }
 
     clear();
     auto const t0 = std::chrono::steady_clock::now();

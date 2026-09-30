@@ -35,10 +35,14 @@ Per-query cost in nanoseconds, at the last window of each percentage, so the str
 | faimGraph    | 19.8 |
 
 ## Scale 24, hits, vertex-uniform: ns per query
-|           |   1% |
-|-----------|------|
-| cuStinger |  9.7 |
-| faimGraph | 12.8 |
+|              |   1% |
+|--------------|------|
+| LANCE thread |  0.1 |
+| LANCE warp   |  0.2 |
+| LANCE level  |  0.1 |
+| GPMA         |  0.8 |
+| cuStinger    |  9.7 |
+| faimGraph    | 12.8 |
 
 ## Scale 24, misses, vertex-uniform: ns per query
 |              |  1% |
@@ -53,10 +57,14 @@ Per-query cost in nanoseconds, at the last window of each percentage, so the str
 | faimGraph    | 4.7 |
 
 ## Scale 24, mixed, vertex-uniform: ns per query
-|           |   1% |
-|-----------|------|
-| cuStinger |  9.5 |
-| faimGraph | 11.9 |
+|              |   1% |
+|--------------|------|
+| LANCE thread |  0.1 |
+| LANCE warp   |  0.2 |
+| LANCE level  |  0.1 |
+| GPMA         |  0.8 |
+| cuStinger    |  9.5 |
+| faimGraph    | 11.9 |
 
 ## Scale 24: how each row answered a query
 | baseline     | mechanism | index_ms at the last window |
@@ -195,3 +203,23 @@ Per-query cost in nanoseconds, at the last window of each percentage, so the str
 | LPMA     |    24 | 1.000 |  mixed |   edge | 7 |  506770 | 1048576 |
 | LPMA     |    24 | 1.000 |  mixed |   edge | 8 |  506770 | 1048576 |
 | LPMA     |    24 | 1.000 |  mixed |   edge | 9 |  506770 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 0 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 1 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 2 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 3 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 4 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 5 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 6 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 7 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 8 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |   hits | vertex | 9 |  522857 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 0 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 1 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 2 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 3 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 4 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 5 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 6 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 7 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 8 |  507132 | 1048576 |
+| LPMA     |    24 | 1.000 |  mixed | vertex | 9 |  507132 | 1048576 |

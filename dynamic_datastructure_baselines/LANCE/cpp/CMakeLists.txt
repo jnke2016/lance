@@ -367,6 +367,8 @@ if(BUILD_TESTS)
     ConfigureBaselineBench(MOLT_INSERTION_BENCH tests/benchmarks/molt_insert_bench.cu)
     ConfigureBaselineBench(MOLT_SCAN_BENCH tests/benchmarks/molt_scan_bench.cu)
     ConfigureBaselineBench(MOLT_LOOKUP_BENCH tests/benchmarks/molt_lookup_bench.cu)
+    ConfigureBaselineBench(MOLT_PAGERANK_BENCH tests/benchmarks/molt_pagerank_bench.cu)
+    ConfigureBaselineBench(MOLT_TC_BENCH tests/benchmarks/molt_tc_bench.cu)
 
     # Diagnostic: reports which vertices an insertion batch actually touches.
     ConfigureBaselineBench(BATCH_PROFILE tests/benchmarks/batch_profile.cu)
@@ -388,7 +390,12 @@ if(BUILD_TESTS)
         # hornetsnest and its primitives, which hold forAllEdges and the
         # BinarySearch load balancer the scan benchmark times.
         "${IPDPS_BASELINE_ROOT}/hornet/hornetsnest/include"
-        "${IPDPS_BASELINE_ROOT}/hornet/primitives")
+        "${IPDPS_BASELINE_ROOT}/hornet/primitives"
+        # PageRankOperators.cuh, which sits beside its .cu in src/ rather than
+        # in include/. The PageRank benchmark includes that file unmodified;
+        # see hornet_pagerank_bench.cu for why it cannot include PageRank.cuh
+        # itself. Nothing else in the tree reads from this directory.
+        "${IPDPS_BASELINE_ROOT}/hornet/hornetsnest/src/Static/PageRank")
     set(IPDPS_INC_custinger
         "${IPDPS_BASELINE_ROOT}/cuStinger/include"
         "${IPDPS_BASELINE_ROOT}/cuStinger/externals/stx-btree/include"
@@ -548,6 +555,14 @@ if(BUILD_TESTS)
                     PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
             endif()
         endif()
+        set(_pr "tests/benchmarks/${_bl}_pagerank_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_pr}")
+            ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_PAGERANK_BENCH ${_pr})
+            if(IPDPS_ARCH_${_bl})
+                set_target_properties(${_BL}_PAGERANK_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
+            endif()
+        endif()
         set(_ins "tests/benchmarks/${_bl}_insert_bench.cu")
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_ins}")
             ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_INSERTION_BENCH ${_ins})
@@ -557,6 +572,31 @@ if(BUILD_TESTS)
             endif()
         endif()
     endforeach()
+
+    # THE cuSTINGER PAGERANK TARGET NEEDS A SECOND REPOSITORY, and only that
+    # target does, so it is wired here rather than into IPDPS_INC_custinger.
+    #
+    # cuStinger's algorithms are not in the cuStinger checkout. They are in the
+    # companion repo cuStinger/cuStingerAlg, which clone.log never fetched; see
+    # custinger_pagerank_bench.cu. Two things come from it: the headers, which
+    # carry pageRankData, the operators and the load balancer, and
+    # src/load_balance.cu, which holds the three balancer members the header
+    # only declares.
+    #
+    # BEFORE, AND THIS IS THE WHOLE POINT OF THE KEYWORD. cuStingerAlg reaches
+    # moderngpu for its prefix sum and its partition search, and cuStinger's
+    # own vendored copy still calls __shfl_down, removed in CUDA 9. Gunrock's
+    # vendored copy is the same moderngpu 2.x with that call patched to
+    # __shfl_down_sync. IPDPS_INC_custinger already names cuStinger's copy, so
+    # appending Gunrock's would leave the unpatched headers winning; prepending
+    # puts the patched ones first. Neither copy is edited.
+    if(TARGET CUSTINGER_PAGERANK_BENCH)
+        target_sources(CUSTINGER_PAGERANK_BENCH PRIVATE
+            "${IPDPS_BASELINE_ROOT}/cuStingerAlg/src/load_balance.cu")
+        target_include_directories(CUSTINGER_PAGERANK_BENCH BEFORE PRIVATE
+            "${IPDPS_BASELINE_ROOT}/gunrock/externals/moderngpu/src/moderngpu"
+            "${IPDPS_BASELINE_ROOT}/cuStingerAlg/include")
+    endif()
 
     # A second Gunrock insertion binary, identical but for the size of its
     # slab pool. SlabHash fixes that pool at compile time as a template
@@ -625,6 +665,18 @@ if(BUILD_TESTS)
                                         GUNROCK_BIGPOOL_SCAN_BENCH ${_gscan})
             if(IPDPS_ARCH_gunrock)
                 set_target_properties(GUNROCK_BIGPOOL_SCAN_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
+            endif()
+        endif()
+
+        # And the same for the PageRank study, which drives that same pipeline
+        # with PageRank in place of the scan.
+        set(_gpr "tests/benchmarks/gunrock_pagerank_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_gpr}")
+            ConfigureBaselineExperiment(gunrock_bigpool GUNROCK_BIGPOOL
+                                        GUNROCK_BIGPOOL_PAGERANK_BENCH ${_gpr})
+            if(IPDPS_ARCH_gunrock)
+                set_target_properties(GUNROCK_BIGPOOL_PAGERANK_BENCH
                     PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
             endif()
         endif()
