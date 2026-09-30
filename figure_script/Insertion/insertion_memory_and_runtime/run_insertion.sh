@@ -50,6 +50,11 @@ SCALES="22 23 24 25 26 27"
 PCTS="0.1 1 10 20 40 80"
 EDGE_FACTOR=16
 ONLY=""          # empty means every baseline the scale allows
+# Real-world graphs, off unless --graphs points at a directory. Swept after
+# the R-MAT ladder rather than interleaved with it, because the helpers that
+# choose baselines, load factors and skips are all keyed on scale and a file
+# has none.
+GRAPH_DIR=""
 
 # Every cell is run REPEATS times and collect.py reports the MINIMUM
 # insertion time of the group, with the relative standard deviation alongside
@@ -162,6 +167,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --scales) SCALES="$2"; shift 2 ;;
     --pcts)   PCTS="$2"; shift 2 ;;
+    --graphs) GRAPH_DIR="$2"; shift 2 ;;
     --device) DEVICE="$2"; shift 2 ;;
     --cap)    CAP="$2"; shift 2 ;;
     --cap_faimgraph) CAP_FAIMGRAPH="$2"; shift 2 ;;
@@ -329,6 +335,46 @@ for s in ${SCALES}; do
     done
   done
 done
+
+# --------------------------------------------------------------- real world
+# THE BATCH IS GENERATED, NOT CARVED OUT OF THE FILE, so the base is the whole
+# dataset and a row labelled with a graph is measured on that graph.
+#
+# R-MAT above gets its batch from a second generator stream, seed 1 against the
+# base's seed 0, so the batch carries the base's degree skew. A real-world file
+# has no such stream, so graph_source draws both endpoints in proportion to
+# degree, which reproduces that same property: a vertex gains new edges in
+# proportion to the edges it already holds, so hubs are hit and the growth
+# paths this study measures actually fire. Nothing is passed for it; the
+# benchmark selects the draw from whether --file was given. See graph_source.h.
+#
+# The baseline list is the one the s22-25 rung uses, and Gunrock runs at its
+# default load factor: both of the helpers above key on scale, which a file
+# does not have, so a real-world cell that stalls or exhausts is recorded by
+# the cap rather than predicted by a skip rule.
+if [ -n "${GRAPH_DIR}" ]; then
+  for f in "${GRAPH_DIR}"/*; do
+    [ -f "${f}" ] || continue
+    g="$(basename "${f}")"
+    for b in MOLT HORNET CUSTINGER FAIMGRAPH GUNROCK GPMA LPMA; do
+      if [ -n "${ONLY}" ] && ! echo " ${ONLY} " | grep -q " ${b} "; then continue; fi
+      for p in ${PCTS}; do
+        reps="${REPEATS}"
+        [ "${b}" = "FAIMGRAPH" ]  && reps="${REPEATS_FAIMGRAPH}"
+        [ "${b}" = "CUSTINGER" ]  && reps="${REPEATS_CUSTINGER}"
+        for rep in $(seq 1 "${reps}"); do
+          echo "----- ${b} ${g} pct=${p} rep=${rep}" >> "${LOG}"
+          if [ "${b}" = "GUNROCK" ]; then
+            EXTRA_ENV="" run_case "${b}" --file "${f}" --pct "${p}"
+          else
+            EXTRA_ENV="" run_case "${b}" --file "${f}" --pct "${p}" ${LANCE_FLAGS}
+          fi
+          [ "$(tail -1 "${LOG}")" = "rc_${b}=0" ] || break
+        done
+      done
+    done
+  done
+fi
 
 echo "SWEEPDONE" >> "${LOG}"
 echo "log: ${LOG}"

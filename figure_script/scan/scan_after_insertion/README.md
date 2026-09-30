@@ -37,7 +37,14 @@ cd figure_script/scan/scan_after_insertion
 ./run_scan.sh --windows 5
 ./run_scan.sh --only MOLT
 ./run_scan.sh --verify                 # add the untimed edge-list check
+./run_scan.sh --graphs ../../../../real-world-datasets   # R-MAT, then datasets
+./run_scan.sh --graphs ../../../../real-world-datasets --scales ""   # datasets only
 ```
+
+R-MAT runs before any dataset, so an early abort still leaves the comparable
+rows on disk. A real-world sweep needs no extra flag: the base is the whole
+file and the batch is generated from its degree distribution, as the
+graph-sources section below explains.
 
 The script builds the seven binaries, runs the six GPU groups side by side,
 writes one log per baseline, scale and percentage into `logs/`, then calls
@@ -66,6 +73,61 @@ consecutive spills; LANCE reached `molt_max_levels = 11` and aborted during the
 40 percent stage. That measures the ladder rather than the scan. Within a
 percentage the windows *are* cumulative, so window 9 always scans a structure
 that already absorbed windows 0 through 8.
+
+### Two graph sources, and where each one's batch comes from
+
+`--rmat_scale N --rmat_edge_factor N` generates the synthetic graph;
+`--file PATH` reads one of `../../../../real-world-datasets`. The two are
+mutually exclusive and `--file` wins if both are given. **In both cases the
+base is the whole graph**, so a row labelled with a dataset is measured on that
+dataset and the base edge count is the file's.
+
+The batch is what differs. R-MAT draws it from a **second generator stream**,
+seed 1 against the base's seed 0, then differences it against the base. Because
+it is the same generator, the batch carries the base's degree skew: a vertex
+receives new edges in proportion to the edges it already holds, so hubs are hit
+and spill, level escalation and block reallocation actually fire. That one
+property is what makes the insertion cost representative.
+
+A real-world file has no generator behind it, so the batch is drawn from the
+**base graph's own degree distribution** instead: both endpoints sampled in
+proportion to degree, then canonicalized and differenced against the base
+exactly as the R-MAT batch is. This reproduces the property above rather than
+approximating the dataset's evolution. The draw needs no prefix sum and no
+alias table, since a uniform index into the two endpoint arrays laid end to end
+already yields a vertex with probability proportional to its degree — a vertex
+appears there once per incident edge.
+
+Generation is deliberately symmetric with R-MAT rather than held to a stricter
+standard. The R-MAT batch is itself a model draw, not real edges, so requiring
+real edges on the real-world side would have meant withholding part of each
+file and measuring a subsample: at the 80% top of the ladder the base would be
+`1/1.8` of the file, which turns roadNet-TX into a 1.07 M-edge graph against
+R-MAT s24's 268 M. The full graph is worth more than the batch's provenance.
+
+Two things this is **not**, both worth knowing before reading a real-world row:
+
+- It is not the dataset's real evolution. A degree-weighted pair joins two
+  vertices with no regard for locality, so the batch has the base's degree
+  distribution but not its clustering or its assortativity, and new edges in a
+  road network are not geographically plausible. That does not affect what this
+  study measures, because insertion and scan cost depend on *which* vertices
+  receive edges rather than on whether the edge is topologically sensible. It
+  does affect a study whose **output** depends on topology, so a PageRank or a
+  triangle count over the grown graph has to be read with this in mind.
+- It is not the uniform draw this replaced. Sampling the vertex set uniformly
+  gives every vertex the same expected number of new edges, so on
+  `soc-twitter-2010` almost every new edge lands on a degree-1 vertex and
+  almost none on a hub, and the growth paths never fire.
+
+The generator works in rounds, because a degree-weighted draw collides with the
+base far more often than a uniform one: hub-hub pairs are both drawn frequently
+and likely to already be edges, which is the same skew that makes the draw
+worth doing. Each round oversamples, drops self loops and duplicates, removes
+what the base already holds and what an earlier round already took, and appends
+the rest. If twelve rounds cannot fill the batch it aborts rather than
+returning a short one, since a batch that under-delivers would be reported
+under the percentage it failed to reach.
 
 ### Two sinks, because walking and materializing are different costs
 
@@ -217,12 +279,30 @@ algorithm walks with, and it measures 2.4 s per scan at scale 25 against 20 to
 slab past the first, `neighbor(idx)` searches the buckets linearly to find the
 base slab and then follows the slab chain, on every neighbour access.
 
-**Only LANCE reports both sinks.** Hornet walks but does not materialize, so
-its `scan_ms` is a walk and its `walk_ms` is -1; cuSTINGER, faimGraph,
-Gunrock, GPMA and LPMA materialize but do not walk. So the walk column is
-comparable across LANCE and Hornet, and the materialize column currently has
-only LANCE in it. Giving Hornet the same two-pass treatment LANCE has is what
-restores the write-against-write comparison.
+**Every baseline now has a walk sink, but Hornet reports it in the wrong
+field.** LANCE, cuSTINGER, faimGraph, GPMA, LPMA and Gunrock each run two
+passes over the same traversal and fill `walk_ms` and `scan_ms` separately.
+Hornet runs only the walk, with a per-thread accumulator and no stores, and
+emits it positionally as `scan_ms` with `walk_ms` at -1, because its
+materializing variant was removed when the atomic turned out to dominate it.
+
+Until that field is moved, two things follow and both are traps. `collect.py`'s
+per-percentage table is keyed on `scan_ms`, so it compares Hornet's walk
+against the other six's materialization, and its walk-against-materialize
+table filters on `walk_ms >= 0` and therefore drops Hornet entirely. Read the
+walk comparison off `walk_ms` for the six and off `scan_ms` for Hornet until
+Hornet sets `walk_ms` and leaves `scan_ms` at -1.
+
+**The logs in `logs/` predate the walk sinks.** They were produced on
+2026-09-29 against binaries that materialized in every baseline; the five walk
+sinks and Hornet's rewrite landed on 2026-09-30. So `results/` carries
+`walk_ms` for LANCE alone and its `scan_ms` column is a materialize timing for
+everything. Nothing in `results/` should be quoted until the sweep is re-run.
+
+**Real-world datasets are parsed on the host.** `graph_file_reader` slurps the
+whole file and builds host vectors before anything reaches the device, so
+`it-2004_edges_symmetric.csv` at 36 GB and `soc-twitter-2010.csv` at 9.4 GB
+need that much host memory plus the device copy. Sweep the small ones first.
 
 **GPMA and LPMA cannot run scale 26, for different reasons.** LPMA's
 `SIZE_TYPE` is `unsigned int`, and at scale 25 it already holds 1,073,741,792

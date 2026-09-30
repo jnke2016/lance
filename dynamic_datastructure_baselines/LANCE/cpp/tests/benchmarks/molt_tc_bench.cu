@@ -321,6 +321,20 @@ int main(int argc, char** argv)
                    static_cast<unsigned long long>(enumerated),
                    static_cast<unsigned long long>(misses),
                    api);
+
+      if (misses > 0) {
+        auto const dump = cugraph::detail::molt_tc_miss_dump<vertex_t, edge_t, false, false>(
+          handle, graph, index, 12);
+        for (auto const& m : dump) {
+          std::fprintf(stderr,
+                       "    [miss] v=%lld key=%lld deg=%llu height=%u cls=%u inline=%u "
+                       "part=%u levels=%u nb0=%u root=%llu ov=%u slot=%u\n",
+                       static_cast<long long>(m.v), static_cast<long long>(m.key),
+                       static_cast<unsigned long long>(m.degree), m.height, m.size_class,
+                       m.is_inline, m.is_partitioned, m.levels, m.nb0,
+                       static_cast<unsigned long long>(m.root), m.has_overflow, m.slot);
+        }
+      }
     }
 
     int64_t first_answer = -1;

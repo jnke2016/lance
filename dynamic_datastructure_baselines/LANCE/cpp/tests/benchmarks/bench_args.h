@@ -164,6 +164,7 @@ struct Args {
   //   level   four lanes per probe, so a warp holds eight of them
   //   all     run each and emit a row per mode
   char const* tc_lookup{"all"};
+
 };
 
 inline Args parse(int argc, char** argv)

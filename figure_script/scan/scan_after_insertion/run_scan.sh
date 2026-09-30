@@ -21,6 +21,8 @@
 #   ./run_scan.sh --windows 5
 #   ./run_scan.sh --only MOLT
 #   ./run_scan.sh --verify              # also check the scan against the input
+#   ./run_scan.sh --graphs ../../../../real-world-datasets
+#   ./run_scan.sh --graphs DIR --scales ""   # real-world only, no R-MAT
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,6 +38,10 @@ EDGE_FACTOR=16
 ONLY=""
 VERIFY=""
 CAP=3600
+# Real-world graphs, off unless --graphs points at a directory. Every file in
+# it is swept, the loader detecting Matrix Market, SNAP edge lists and gzip
+# from the content rather than the extension.
+GRAPH_DIR=""
 
 # LANCE runs with the flags every other LANCE measurement in this project uses;
 # create_molt_graph_from_edgelist defaults three of them off, so stating them
@@ -80,12 +86,38 @@ while [ $# -gt 0 ]; do
     --only)    ONLY="$2"; shift 2 ;;
     --verify)  VERIFY="--verify"; shift ;;
     --cap)     CAP="$2"; shift 2 ;;
+    --graphs)  GRAPH_DIR="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "${LOGS}"
 STAMP="$(date +%Y%m%d_%H%M%S)"
+
+# THE REAL-WORLD BATCH IS GENERATED, NOT CARVED OUT OF THE FILE, so the base
+# is the whole dataset and a row labelled with a graph is measured on that
+# graph. R-MAT gets its batch from a second generator stream, seed 1 against
+# the base's seed 0; a file has no such stream, so graph_source draws both
+# endpoints in proportion to degree, which reproduces the property that makes
+# the R-MAT batch representative, that a vertex gains new edges in proportion
+# to the edges it already holds. Nothing has to be passed for it: the
+# benchmark picks the draw from whether --file was given. See graph_source.h.
+
+# One token per graph, consumed by run_group. R-MAT first so the synthetic
+# ladder is on the record before any dataset runs, and so an early abort still
+# leaves the comparable rows.
+TARGETS=""
+for s in ${SCALES}; do TARGETS="${TARGETS} rmat:${s}"; done
+if [ -n "${GRAPH_DIR}" ]; then
+  for f in "${GRAPH_DIR}"/*; do
+    [ -f "${f}" ] || continue
+    TARGETS="${TARGETS} file:${f}"
+  done
+fi
+if [ -z "${TARGETS// /}" ]; then
+  echo "nothing to run: --scales is empty and --graphs gave no files" >&2
+  exit 2
+fi
 
 # The binaries. Built here rather than assumed, for the same reason the other
 # two studies build: a stale binary is indistinguishable from a result.
@@ -117,20 +149,38 @@ run_group() {
   for b in ${baselines}; do
     if [ -z "${ONLY}" ] || [ "${ONLY}" = "${b}" ]; then warm_gpu "${dev}"; break; fi
   done
-  for s in ${SCALES}; do
+  for t in ${TARGETS}; do
+    # One token, two shapes. R-MAT takes a scale and an edge factor; a file
+    # takes a path and the hold-out that supplies its batch. The tag is what
+    # names the log, and collect.py keys on the graph= field the benchmark
+    # prints rather than on this, so a tag is for humans reading logs/.
+    local graph_args tag
+    case "${t}" in
+      rmat:*)
+        local s="${t#rmat:}"
+        graph_args="--rmat_scale ${s} --rmat_edge_factor ${EDGE_FACTOR}"
+        tag="s${s}"
+        ;;
+      file:*)
+        local f="${t#file:}"
+        graph_args="--file ${f}"
+        tag="$(basename "${f}")"
+        ;;
+    esac
+
     for b in ${baselines}; do
       [ -n "${ONLY}" ] && [ "${ONLY}" != "${b}" ] && continue
       for p in ${PCTS}; do
-      local log="${LOGS}/${b}_s${s}_p${p}_${STAMP}.log"
+      local log="${LOGS}/${b}_${tag}_p${p}_${STAMP}.log"
       {
-        echo "# $(date -Is) baseline=${b} scale=${s} pct=${p} windows=${WINDOWS} device=${dev}"
+        echo "# $(date -Is) baseline=${b} graph=${tag} pct=${p} windows=${WINDOWS} device=${dev}"
       } > "${log}"
       if [ "${b}" = "MOLT" ]; then
         docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
           source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
           cd ${BUILD}
           export LD_PRELOAD=${BUILD}/libcugraph.so
-          timeout ${CAP} ./MOLT_SCAN_BENCH --rmat_scale ${s} --rmat_edge_factor ${EDGE_FACTOR} \
+          timeout ${CAP} ./MOLT_SCAN_BENCH ${graph_args} \
             --pcts \"${p}\" --windows ${WINDOWS} ${LANCE_FLAGS} ${VERIFY}" >> "${log}" 2>&1
       else
         local bin="${b}_SCAN_BENCH"
@@ -139,11 +189,11 @@ run_group() {
         docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
           source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
           cd ${BUILD}
-          timeout ${CAP} ./${bin} --rmat_scale ${s} --rmat_edge_factor ${EDGE_FACTOR} \
+          timeout ${CAP} ./${bin} ${graph_args} \
             --pcts \"${p}\" --windows ${WINDOWS} ${VERIFY}" >> "${log}" 2>&1
       fi
       echo "# exit=$? lines=$(grep -c '^SCAN' "${log}")" >> "${log}"
-      echo "${b} s${s} p${p} done, $(grep -c '^SCAN' "${log}") SCAN lines"
+      echo "${b} ${tag} p${p} done, $(grep -c '^SCAN' "${log}") SCAN lines"
       done
     done
   done

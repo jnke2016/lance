@@ -99,6 +99,7 @@
 #include <cstdint>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace cugraph {
 
@@ -261,10 +262,13 @@ struct molt_tc_bucket_t {
     return is_inline ? molt_inline_key<vertex_t>(locator, s) : keys[s];
   }
 
-  /// Is slot @p s a real neighbor? Both sentinels, per requirement 134.
+  /// Is slot @p s a real neighbor? Every sentinel, per requirement 134, which is
+  /// the index pad and BOTH empty values: a partitioned bucket holds
+  /// molt_slot_erased wherever a delete has been, and counting one as a neighbor
+  /// would put a non-vertex into a triplet.
   __device__ __forceinline__ bool live(vertex_t k) const
   {
-    return (k != molt_key_pad<vertex_t>) && (k != molt_slot_dead<vertex_t>);
+    return (k != molt_key_pad<vertex_t>) && molt_slot_live<vertex_t>(k);
   }
 };
 
@@ -374,7 +378,7 @@ __device__ inline bool molt_tc_lookup_level_tile(molt_device_view_t<vertex_t, ed
 
   bool hit = false;
 
-  if (active && (key != molt_slot_dead<vertex_t>)) {
+  if (active && molt_slot_live<vertex_t>(key)) {
     if ((v >= 0) && (static_cast<size_t>(v) < view.descriptors.size())) {
       // ONE BROADCAST. All four lanes read the same descriptor, so the tile pays
       // what a single thread pays and every lane then knows the shape without
@@ -637,7 +641,8 @@ __global__ static void molt_tc_probe_miss_kernel(molt_device_view_t<vertex_t, ed
     for (uint32_t s = 0; s < b.slots; ++s) {
       auto const v = b.key(s);
       if (!b.live(v)) { continue; }
-      if (!molt_lookup_thread<vertex_t, edge_t>(view, v, u, has_levels)) { ++acc; }
+      if (molt_lookup_thread<vertex_t, edge_t>(view, v, u, has_levels)) { continue; }
+      ++acc;
     }
   }
 
@@ -666,6 +671,104 @@ uint64_t molt_tc_probe_misses(
   RAFT_CHECK_CUDA(stream);
 
   return static_cast<uint64_t>(total.value(stream));
+}
+
+/// One edge the walk found and the probe did not, with the shape of the vertex
+/// whose lookup failed. A DIAGNOSTIC; see molt_tc_probe_miss_kernel.
+struct molt_tc_miss_t {
+  int64_t v;        ///< the vertex whose adjacency was probed
+  int64_t key;      ///< the key that is present but was not found
+  uint64_t degree;  ///< v's degree
+  uint32_t height;
+  uint32_t size_class;
+  uint32_t levels;      ///< partitioned only
+  uint32_t nb0;         ///< partitioned only: level 0's bucket count
+  uint64_t root;
+  uint32_t is_inline;
+  uint32_t is_partitioned;
+  uint32_t has_overflow;
+  uint32_t slot;  ///< which slot of u's bucket held it
+};
+
+template <typename vertex_t, typename edge_t, bool has_levels>
+__global__ static void molt_tc_miss_dump_kernel(molt_device_view_t<vertex_t, edge_t> view,
+                                                molt_tc_index_view_t<vertex_t, edge_t> index,
+                                                size_t n_work,
+                                                molt_tc_miss_t* out,
+                                                uint32_t cap,
+                                                unsigned int* n_out)
+{
+  auto const step = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  for (auto w = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x; w < n_work; w += step) {
+    auto const u = index.owner[w];
+    auto const b = molt_tc_bucket_at<vertex_t, edge_t>(
+      view, view.descriptors[u], index.unit[w], index.size_class[w]);
+    for (uint32_t s = 0; s < b.slots; ++s) {
+      auto const v = b.key(s);
+      if (!b.live(v)) { continue; }
+      if (molt_lookup_thread<vertex_t, edge_t>(view, v, u, has_levels)) { continue; }
+
+      auto const at = atomicAdd(n_out, 1u);
+      if (at >= cap) { continue; }
+
+      auto const desc    = view.descriptors[v];
+      auto const locator = desc.locator;
+      auto const degree  = molt_degree_of(desc);
+      auto const height  = molt_height(locator);
+      auto const part    = molt_is_partitioned(height);
+
+      molt_tc_miss_t r{};
+      r.v              = static_cast<int64_t>(v);
+      r.key            = static_cast<int64_t>(u);
+      r.degree         = degree;
+      r.height         = height;
+      r.size_class     = molt_size_class(locator);
+      r.levels         = part ? molt_partition_levels(height) : 0u;
+      r.nb0            = part ? static_cast<uint32_t>(
+                       molt_partition_range<vertex_t, edge_t>(locator, degree))
+                              : 0u;
+      r.root           = static_cast<uint64_t>(molt_root(locator));
+      r.is_inline      = view.is_inline(v) ? 1u : 0u;
+      r.is_partitioned = part ? 1u : 0u;
+      r.has_overflow   = molt_has_overflow(locator) ? 1u : 0u;
+      r.slot           = s;
+      out[at]          = r;
+    }
+  }
+}
+
+template <typename vertex_t, typename edge_t, bool store_transposed, bool multi_gpu>
+std::vector<molt_tc_miss_t> molt_tc_miss_dump(
+  raft::handle_t const& handle,
+  molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu> const& graph,
+  molt_tc_index_t<vertex_t, edge_t> const& index,
+  uint32_t cap)
+{
+  auto const stream = handle.get_stream();
+  auto const n_work = index.size();
+  std::vector<molt_tc_miss_t> host;
+  if (n_work == 0) { return host; }
+
+  auto const view = graph.view().device_view();
+  rmm::device_uvector<molt_tc_miss_t> out(cap, stream);
+  rmm::device_scalar<unsigned int> n_out(0, stream);
+
+  auto const grid = raft::grid_1d_thread_t(
+    n_work, molt_probe_block_size, handle.get_device_properties().maxGridSize[0]);
+  molt_dispatch_flags(view.growth.rows != nullptr, [&](auto l) {
+    molt_tc_miss_dump_kernel<vertex_t, edge_t, decltype(l)::value>
+      <<<grid.num_blocks, grid.block_size, 0, stream>>>(
+        view, molt_tc_index_view(index), n_work, out.data(), cap, n_out.data());
+  });
+  RAFT_CHECK_CUDA(stream);
+
+  auto n = static_cast<size_t>(n_out.value(stream));
+  if (n > cap) { n = cap; }
+  host.resize(n);
+  if (n > 0) { raft::update_host(host.data(), out.data(), n, stream); }
+  handle.sync_stream();
+  return host;
 }
 
 // ----------------------------------------------------------------------------

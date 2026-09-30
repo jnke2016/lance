@@ -107,14 +107,24 @@ static_assert(sizeof(geometry64::child_t) == 8);
 static_assert(geometry::entry_bytes == 8 && geometry::fanout * 8 == 128);
 static_assert(geometry64::entry_bytes == 16 && geometry64::fanout * 16 == 128);
 
-// The two MOLT sentinels are DIFFERENT values and must stay that way: a dead leaf
-// slot has to lose an equality test, and an unused separator has to lose the
-// descent's `sep <= key` test, which -1 would win. molt_slot_dead is spelled out
-// in molt_graph.hpp because that header cannot include graph.hpp, so this is the
-// assert that keeps the two spellings in agreement (requirement 134).
+// The THREE MOLT sentinels are DIFFERENT values and must stay that way: a dead
+// leaf slot has to lose an equality test, an unused separator has to lose the
+// descent's `sep <= key` test, which -1 would win, and a slot a delete erased has
+// to be distinguishable from one no key ever occupied, since only the second ends
+// a bucket scan. molt_slot_dead is spelled out in molt_graph.hpp because that
+// header cannot include graph.hpp, so this is the assert that keeps the two
+// spellings in agreement (requirement 134).
 static_assert(cugraph::molt_slot_dead<vertex_t> == static_cast<vertex_t>(-1));
 static_assert(cugraph::molt_slot_dead<int64_t> == static_cast<int64_t>(-1));
 static_assert(cugraph::molt_slot_dead<vertex_t> != cugraph::molt_key_pad<vertex_t>);
+static_assert(cugraph::molt_slot_erased<vertex_t> == static_cast<vertex_t>(-2));
+static_assert(cugraph::molt_slot_erased<int64_t> == static_cast<int64_t>(-2));
+static_assert(cugraph::molt_slot_erased<vertex_t> != cugraph::molt_slot_dead<vertex_t>);
+static_assert(cugraph::molt_slot_erased<vertex_t> != cugraph::molt_key_pad<vertex_t>);
+// The one test that knows there are two empty values, and both have to fail it.
+static_assert(!cugraph::molt_slot_live(cugraph::molt_slot_dead<vertex_t>));
+static_assert(!cugraph::molt_slot_live(cugraph::molt_slot_erased<vertex_t>));
+static_assert(cugraph::molt_slot_live(vertex_t{0}));
 // and the agreement with invalid_vertex_id is asserted in molt_build_test.cu,
 // which already includes graph.hpp
 

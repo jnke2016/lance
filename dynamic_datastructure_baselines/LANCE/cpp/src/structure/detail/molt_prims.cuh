@@ -713,7 +713,7 @@ __global__ static void molt_scan_search_kernel(molt_device_view_t<vertex_t, edge
       auto const lim   = (h == 1u) ? static_cast<uint32_t>(molt_degree_of(desc)) : slots;
       for (uint32_t s = 0; s < lim; ++s) {
         auto const key = kp[s];
-        if (key == molt_key_pad<vertex_t> || key == molt_slot_dead<vertex_t>) { continue; }
+        if ((key == molt_key_pad<vertex_t>) || !molt_slot_live<vertex_t>(key)) { continue; }
         mine[cnt++] = key;
       }
     }
@@ -954,7 +954,7 @@ __global__ static void molt_scan_work_kernel(molt_device_view_t<vertex_t, edge_t
       auto const* k    = view.pool.leaf_keys(cls, u);
       for (uint32_t s = 0; s < slots; ++s) {
         auto const key = k[s];
-        if (key == molt_key_pad<vertex_t> || key == molt_slot_dead<vertex_t>) { continue; }
+        if ((key == molt_key_pad<vertex_t>) || !molt_slot_live<vertex_t>(key)) { continue; }
         mine[n++] = key;
       }
     }
@@ -1131,7 +1131,7 @@ __global__ static void molt_reduce_e_thread_kernel(molt_pool_view_t<vertex_t, ed
     T acc{};
     for (uint32_t s = 0; s < slots; ++s) {
       auto const minor = is_inl ? molt_inline_key<vertex_t>(loc, s) : keys[s];
-      if (minor == molt_slot_dead<vertex_t>) { continue; }
+      if (!molt_slot_live<vertex_t>(minor)) { continue; }
 
       if (dir == molt_direction_t::push) {
         // major is the source, minor the destination.
@@ -1212,7 +1212,7 @@ __global__ static void molt_reduce_e_warp_kernel(molt_pool_view_t<vertex_t, edge
                        : is_inl
                          ? molt_inline_key<vertex_t>(descriptors[major].locator, lane)
                          : pool.leaf_keys(cls, u)[lane];
-    auto const live = (lane < slots) && (minor != molt_slot_dead<vertex_t>);
+    auto const live = (lane < slots) && molt_slot_live<vertex_t>(minor);
 
     T acc{};
     if (live) {
@@ -1314,7 +1314,7 @@ __global__ static void molt_reduce_e_sector_kernel(molt_pool_view_t<vertex_t, ed
 
       for (uint32_t s = first; s < last; ++s) {
         auto const minor = is_inl ? molt_inline_key<vertex_t>(loc, s) : keys[s];
-        if (minor == molt_slot_dead<vertex_t>) { continue; }
+        if (!molt_slot_live<vertex_t>(minor)) { continue; }
 
         if (dir == molt_direction_t::push) {
           auto const c = e_op(major, minor, major_val, edge_value.get(vcls, u, s));
@@ -1508,7 +1508,7 @@ __global__ static void molt_scatter_e_kernel(molt_pool_view_t<vertex_t, edge_t> 
     T acc{};
     for (uint32_t s = 0; s < slots; ++s) {
       auto const minor = is_inl ? molt_inline_key<vertex_t>(loc, s) : keys[s];
-      if (minor == molt_slot_dead<vertex_t>) { continue; }
+      if (!molt_slot_live<vertex_t>(minor)) { continue; }
 
       auto const c = e_op(major, minor, edge_value.get(vcls, u, s));
       if (onto_minor) {

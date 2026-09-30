@@ -32,6 +32,33 @@ STREAM_FIELDS = [
 ORDER = ["MOLT", "Hornet", "cuStinger", "faimGraph", "Gunrock", "GPMA", "LPMA"]
 LABEL = {"MOLT": "LANCE"}
 
+
+# THE TABLE AXIS IS THE GRAPH, NOT THE R-MAT SCALE. It used to be the scale
+# alone, parsed with `rmat s(\d+)` and skipping the row when that did not
+# match, so every real-world measurement in logs/ was silently dropped and no
+# dataset could ever reach a table.
+#
+# Both spellings have to normalise to the same axis, because the INSERT line
+# and the "----- B <graph> pct=P" marker that carries the exit code are parsed
+# separately: a line says "rmat s24 ef16" or "roadNet-CA.mtx [MatrixMarket]",
+# while a marker says "s24" or "roadNet-CA.mtx". Reducing both to "s24" /
+# "roadNet-CA.mtx" is what keeps a cell's measurement and its outcome on the
+# same key.
+def axis_of(graph):
+    m = re.search(r"rmat s(\d+)", graph)
+    return "s" + m.group(1) if m else graph.split(" [")[0]
+
+
+# R-MAT in scale order first, then the datasets alphabetically.
+def axis_order(a):
+    m = re.fullmatch(r"s(\d+)", a)
+    return (0, int(m.group(1)), "") if m else (1, 0, a)
+
+
+def axis_title(a):
+    m = re.fullmatch(r"s(\d+)", a)
+    return f"Scale {m.group(1)}" if m else a
+
 # The cause is not inferred from the code. 134 and 139 were both traced to
 # 32-bit overflows inside the baselines, not to exhaustion, so the label
 # reports the signal and leaves the diagnosis to the log and the README.
@@ -97,10 +124,7 @@ def main(root):
     cells, scales, pcts = {}, set(), set()
     groups = {}
     for src, g in rows:
-        m = re.search(r"rmat s(\d+)", g["graph"])
-        if not m:
-            continue
-        s, p = int(m.group(1)), float(g["pct"])
+        s, p = axis_of(g["graph"]), float(g["pct"])
         scales.add(s)
         pcts.add(p)
         key = (g["baseline"], s, p)
@@ -152,10 +176,9 @@ def main(root):
     stream_cells, s_scales, s_pcts = {}, set(), set()
     s_groups = {}
     for src, g in stream_rows:
-        m = re.search(r"rmat s(\d+)", g["graph"])
-        if not m or not g["n_windows"]:
+        if not g["n_windows"]:
             continue
-        s, p = int(m.group(1)), float(g["pct"])
+        s, p = axis_of(g["graph"]), float(g["pct"])
         s_scales.add(s)
         s_pcts.add(p)
         key = (g["baseline"], s, p)
@@ -189,8 +212,8 @@ def main(root):
         g["source_log"] = src
         stream_cells[key] = g
 
-    scales, pcts = sorted(scales), sorted(pcts)
-    s_scales, s_pcts = sorted(s_scales), sorted(s_pcts)
+    scales, pcts = sorted(scales, key=axis_order), sorted(pcts)
+    s_scales, s_pcts = sorted(s_scales, key=axis_order), sorted(s_pcts)
     names = [n for n in ORDER if any((n, s, p) in cells
                                      for s in scales for p in pcts)]
     s_names = [n for n in ORDER if any((n, s, p) in stream_cells
@@ -242,10 +265,13 @@ def main(root):
     for path in paths:
         book = s_outcome if os.path.basename(path) in stream_logs else outcome
         for line in open(path, errors="replace"):
-            m = re.match(r"-----\s+(\S+)\s+s(\d+)\s+pct=([0-9.]+)", line)
+            # The graph token is sNN for R-MAT and a file name for a dataset,
+            # so it is matched as an opaque field and normalised the same way
+            # the INSERT line's graph= is.
+            m = re.match(r"-----\s+(\S+)\s+(\S+)\s+pct=([0-9.]+)", line)
             if m:
                 cell = (EMIT.get(m.group(1), m.group(1)),
-                        int(m.group(2)), float(m.group(3)))
+                        axis_of(m.group(2)), float(m.group(3)))
                 continue
             m = re.match(r"rc_(\S+?)=(\S+)\s*$", line)
             if not m or cell is None:
@@ -274,8 +300,10 @@ def main(root):
             stream_cells.pop(c, None)
 
     def failures(book):
-        return [(LABEL.get(c[0], c[0]), "s%d" % c[1], "%g%%" % c[2], why)
-                for c, why in sorted(book.items(), key=lambda kv: kv[0][1:])
+        return [(LABEL.get(c[0], c[0]), c[1], "%g%%" % c[2], why)
+                for c, why in sorted(book.items(),
+                                     key=lambda kv: (axis_order(kv[0][1]),
+                                                     kv[0][2], kv[0][0]))
                 if why]
 
     status, s_status = failures(outcome), failures(s_outcome)
@@ -288,8 +316,8 @@ def main(root):
     # already gone from cells and stream_cells, so it is absent here too.
     def write_resolved(path, book, fields):
         with open(path, "w") as f:
-            f.write("\t".join(["source_log", "scale"] + fields) + "\n")
-            for (b, s, p) in sorted(book, key=lambda k: (k[0], k[1], k[2])):
+            f.write("\t".join(["source_log", "graph_axis"] + fields) + "\n")
+            for (b, s, p) in sorted(book, key=lambda k: (k[0], axis_order(k[1]), k[2])):
                 g = book[(b, s, p)]
                 f.write("\t".join([g.get("source_log", ""), str(s)]
                                   + [g.get(k, "") for k in fields]) + "\n")
@@ -318,7 +346,7 @@ def main(root):
                 "size in the\nmemory-footprint experiment and is excluded by "
                 "the run script rather than\nre-measured here.\n")
         for s in scales:
-            f.write(f"\n---\n\n## Scale {s}\n")
+            f.write(f"\n---\n\n## {axis_title(s)}\n")
             f.write("\n### Insertion time, ms\n\n")
             f.write(table("insert_ms", "%.2f", s))
             f.write("\n### Insertion throughput, Medge/s\n\n")
@@ -350,7 +378,7 @@ def main(root):
                     "sits near 1, and anything above that is the price of "
                     "the\nedges already there.\n")
             for s in s_scales:
-                f.write(f"\n---\n\n## Scale {s}, streaming\n")
+                f.write(f"\n---\n\n## {axis_title(s)}, streaming\n")
                 f.write("\n### Total insertion time over all windows, ms\n\n")
                 f.write(stream_table("total_ms", "%.2f", s))
                 f.write("\n### First window, ms\n\n")

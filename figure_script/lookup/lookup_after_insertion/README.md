@@ -23,13 +23,23 @@ export LANCE_CONTAINER=<your container>
 ./run_lookup.sh --mixes hits --draws edge
 ./run_lookup.sh --only MOLT
 ./run_lookup.sh --queries 262144
+./run_lookup.sh --graphs ../../../real-world-datasets   # R-MAT, then every file
+./run_lookup.sh --graphs DIR --scales ""                # the datasets only
 ```
 
 The script builds the seven binaries, runs four GPU groups side by side,
-writes one log per baseline, scale, percentage, mix and draw into `logs/`,
+writes one log per baseline, graph, percentage, mix and draw into `logs/`,
 then calls `collect.py` to regenerate `results/`. Nothing in `results/` is
 written by hand, and `collect.py` can be re-run on its own since it only
 parses `logs/`.
+
+`--graphs DIR` adds one run per file in `DIR` alongside the R-MAT ladder. A
+file's base graph is the whole file and its insertion batch is generated from
+that graph's own degree distribution, which is the same skew R-MAT's
+second-seed batch carries; see the scan study's README and `graph_source.h`
+for why the batch is generated rather than withheld. Query sets are unaffected
+by the choice of graph, since both the hit and the miss draw are taken from
+whatever the structure actually holds.
 
 ---
 

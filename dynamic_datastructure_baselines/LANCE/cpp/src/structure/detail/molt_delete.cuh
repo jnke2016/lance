@@ -357,25 +357,27 @@ __global__ static void molt_delete_kernel(molt_device_view_t<vertex_t, edge_t> v
  * The tree path erases by swap-with-last, which is why delete refused a
  * partitioned graph for so long: the key swapped into the hole belongs to
  * whichever bucket ITS hash names, so moving it puts it where no reader looks.
- * Here the slot is simply returned to the dead marker, and three things make
- * that enough.
+ * Here the slot is returned to an EMPTY marker and nothing moves. Which marker
+ * is the whole of the correctness argument.
  *
- * A HOLE IS AUTOMATICALLY REUSABLE. molt_claim_in_level finds a free slot by
- * looking for that same marker, so the next key hashing here takes it. There is
- * nothing to publish and no free list to maintain.
+ * A HOLE MUST NOT LET A LATER PROBE STOP EARLY, and that is the only real
+ * hazard. A bucket scan concludes absent on reaching a slot no key has ever
+ * occupied, because placement takes the lowest free slot, so an untouched slot
+ * proves the sector was never full and therefore that nothing was ever pushed
+ * past it. Writing molt_slot_dead here handed that proof to a slot that HAD
+ * been occupied, and every key displaced past this sector became unreachable.
+ * So the store is molt_slot_erased, which is empty to every reader but is not
+ * the never-occupied value and so does not end a scan.
  *
- * A HOLE MUST NOT LET A LATER PROBE STOP EARLY, which is the one real hazard.
- * The stop rule reads "a bucket with room never displaced anything", and that
- * is true only while a filled slot stays filled. So if the bucket was FULL
- * before the clear it may have pushed keys past itself, and the displacement
- * bit is set to say so; molt_walk_stops and molt_bucket_probe_sectored both
- * honour it and keep walking. Fullness is read from the same 128 B this scan
- * already has, so the rule costs nothing.
+ * A HOLE IS STILL REUSABLE. molt_claim_in_level claims either empty value, so
+ * the next key hashing here takes it. There is nothing to publish and no free
+ * list to maintain.
  *
- * THE WHOLE BUCKET IS SCANNED rather than the key's own sector. The deleter can
- * afford it — the line is already in registers — and it means the erase does
- * not have to reason about which sector a key was displaced into, so it finds
- * everything a reader could find and a little more.
+ * NO STICKY BIT. molt_overflow_displaced used to carry "this bucket displaced
+ * something" because a hole was indistinguishable from an untouched slot and
+ * the fullness argument had to be replaced by a recorded fact. Two markers
+ * restore the argument, so the bit is gone along with the bucket read and the
+ * lost early exit it cost every later erase.
  */
 template <typename vertex_t, typename edge_t>
 __device__ inline bool molt_erase_in_level(molt_pool_view_t<vertex_t, edge_t> const& pool,
@@ -384,7 +386,6 @@ __device__ inline bool molt_erase_in_level(molt_pool_view_t<vertex_t, edge_t> co
                                            uint64_t h,
                                            vertex_t key,
                                            bool iceberg,
-                                           molt_overflow_view_t ov,
                                            bool sector)
 {
   using geometry        = molt_geometry_t<vertex_t, edge_t>;
@@ -405,46 +406,36 @@ __device__ inline bool molt_erase_in_level(molt_pool_view_t<vertex_t, edge_t> co
     auto const unit = base + stride * b;
     auto* keys      = pool.leaf_keys(cls, unit);
 
-    auto const i    = molt_overflow_index<vertex_t, edge_t>(unit);
-    auto const disp = ov.covers(i) && (((ov.at(i) >> molt_overflow_displaced) & 1u) != 0u);
-
     // SECTOR BY SECTOR FROM THE KEY'S OWN, exactly the order and the extent
     // molt_bucket_probe_sectored uses, which is what makes the erase find
     // precisely what a reader finds and cost what a reader costs. Scanning the
     // whole 128 B instead was four times the work per bucket.
     auto s = first;
     for (uint32_t t = 0; t < sectors; ++t) {
-      auto* sk  = keys + s * width;
-      int at    = -1;
-      bool room = false;
+      auto* sk = keys + s * width;
+      int at   = -1;
       for (uint32_t j = 0; j < width; ++j) {
-        auto const k = sk[j];
-        if (k == key) {
-          at = static_cast<int>(j);
-        } else if (k == molt_slot_dead<vertex_t>) {
-          room = true;
-        }
+        if (sk[j] == key) { at = static_cast<int>(j); }
       }
 
       if (at >= 0) {
-        // MARK ONLY IF THIS SECTOR WAS FULL, which is the precise version of the
-        // rule rather than the blanket one. A key is displaced past a sector only
-        // if that sector was full, so a hole in a sector that had room cannot
-        // hide anything and needs no bit. Marking every bucket a delete touched
-        // was correct but self-defeating: it stripped those buckets of their
-        // early exit, so each later erase walked further, and the cost per
-        // deleted key climbed as the graph emptied.
-        if (!room) {
-          molt_overflow_mark(ov, i, molt_overflow_displaced);
-        }
-        molt_cas_slot<vertex_t>(sk + at, key, molt_slot_dead<vertex_t>);
+        // molt_slot_erased, NOT molt_slot_dead, and that store is the whole of
+        // the fix. A slot that has never been occupied ends a reader's scan,
+        // because placement takes the lowest free slot and so an untouched slot
+        // proves the sector was never full. Writing that value here claimed the
+        // same proof for a slot that HAD been occupied, and every key displaced
+        // past this sector became unreachable.
+        molt_cas_slot<vertex_t>(sk + at, key, molt_slot_erased<vertex_t>);
         return true;
       }
 
-      // A sector with room ends the search here, on the same terms the reader
-      // ends it: nothing was displaced past a sector that had space, unless the
-      // bucket carries the bit saying otherwise.
-      if (room && !disp) { return false; }
+      // THE READER'S STOP RULE, VERBATIM. molt_sector_probe_thread concludes
+      // absent when the sector's LAST slot is molt_slot_dead and not when the
+      // sector merely has space, and the two stopped agreeing the moment a
+      // delete could leave a hole behind a live slot. An erase that stopped
+      // earlier than a probe would leave an edge the graph still answers yes to,
+      // so it stops on the same word the probe reads.
+      if (sk[width - 1] == molt_slot_dead<vertex_t>) { return false; }
       s = (s + 1u < sectors) ? (s + 1u) : 0u;
     }
 
@@ -458,9 +449,7 @@ __device__ inline bool molt_erase_in_level(molt_pool_view_t<vertex_t, edge_t> co
  *
  * The read-only half of the erase, so that a per-edge launch can search in
  * parallel without threads observing each other's holes. Reports the unit and
- * slot it found, and through @p mark whether that key's SECTOR was full, which
- * is the condition under which the hole about to be made could hide a key
- * displaced past it. The caller writes; see molt_partition_clear_kernel.
+ * slot it found; the caller writes, see molt_partition_clear_kernel.
  *
  * Walks exactly what a reader walks: a lap of each level, sectors from the key's
  * own, stopping where the stop rule lets a probe stop, so it finds precisely
@@ -473,11 +462,9 @@ __device__ inline bool molt_find_in_level(molt_pool_view_t<vertex_t, edge_t> con
                                           uint64_t h,
                                           vertex_t key,
                                           bool iceberg,
-                                          molt_overflow_view_t const& ov,
                                           bool sector,
                                           molt_unit_t* unit_out,
-                                          int32_t* slot_out,
-                                          bool* mark_out)
+                                          int32_t* slot_out)
 {
   using geometry        = molt_geometry_t<vertex_t, edge_t>;
   auto constexpr cls    = geometry::multi_leaf_class;
@@ -494,30 +481,22 @@ __device__ inline bool molt_find_in_level(molt_pool_view_t<vertex_t, edge_t> con
     auto const unit = base + stride * b;
     auto const* keys = pool.leaf_keys(cls, unit);
 
-    auto const i    = molt_overflow_index<vertex_t, edge_t>(unit);
-    auto const disp = ov.covers(i) && (((ov.at(i) >> molt_overflow_displaced) & 1u) != 0u);
-
     auto s = first;
     for (uint32_t t = 0; t < sectors; ++t) {
       auto const* sk = keys + s * width;
       int at         = -1;
-      bool room      = false;
       for (uint32_t j = 0; j < width; ++j) {
-        auto const k = sk[j];
-        if (k == key) {
-          at = static_cast<int>(j);
-        } else if (k == molt_slot_dead<vertex_t>) {
-          room = true;
-        }
+        if (sk[j] == key) { at = static_cast<int>(j); }
       }
 
       if (at >= 0) {
         *unit_out = unit;
         *slot_out = static_cast<int32_t>(s * width + static_cast<uint32_t>(at));
-        *mark_out = !room;
         return true;
       }
-      if (room && !disp) { return false; }
+      // molt_erase_in_level's rule, for the same reason: this has to stop where
+      // a probe stops or it reports absent for a key a probe would find.
+      if (sk[width - 1] == molt_slot_dead<vertex_t>) { return false; }
       s = (s + 1u < sectors) ? (s + 1u) : 0u;
     }
 
@@ -533,8 +512,7 @@ __device__ inline bool molt_partition_find(molt_device_view_t<vertex_t, edge_t> 
                                            uint64_t v,
                                            vertex_t key,
                                            molt_unit_t* unit_out,
-                                           int32_t* slot_out,
-                                           bool* mark_out)
+                                           int32_t* slot_out)
 {
   auto const loc    = desc.locator;
   auto const levels = molt_partition_levels(molt_height(loc));
@@ -554,11 +532,9 @@ __device__ inline bool molt_partition_find(molt_device_view_t<vertex_t, edge_t> 
                                            h,
                                            key,
                                            view.iceberg,
-                                           view.ov,
                                            view.sector,
                                            unit_out,
-                                           slot_out,
-                                           mark_out)) {
+                                           slot_out)) {
     return true;
   }
 
@@ -571,11 +547,9 @@ __device__ inline bool molt_partition_find(molt_device_view_t<vertex_t, edge_t> 
                                              h,
                                              key,
                                              view.iceberg,
-                                             view.ov,
                                              view.sector,
                                              unit_out,
-                                             slot_out,
-                                             mark_out)) {
+                                             slot_out)) {
       return true;
     }
   }
@@ -605,7 +579,7 @@ __device__ inline bool molt_partition_erase(molt_device_view_t<vertex_t, edge_t>
 
   auto h = molt_key_product<vertex_t>(key);
   if (molt_erase_in_level<vertex_t, edge_t>(
-        view.pool, base0, nb0, h, key, view.iceberg, view.ov, view.sector)) {
+        view.pool, base0, nb0, h, key, view.iceberg, view.sector)) {
     return true;
   }
 
@@ -613,7 +587,7 @@ __device__ inline bool molt_partition_erase(molt_device_view_t<vertex_t, edge_t>
     h              = molt_next_level_product(h);
     auto const lvl = view.growth.level_at(static_cast<uint64_t>(molt_root(loc)), l);
     if (molt_erase_in_level<vertex_t, edge_t>(
-          view.pool, lvl.base, lvl.buckets, h, key, view.iceberg, view.ov, view.sector)) {
+          view.pool, lvl.base, lvl.buckets, h, key, view.iceberg, view.sector)) {
       return true;
     }
   }
@@ -715,22 +689,12 @@ __global__ static void molt_delete_grouped_kernel(molt_device_view_t<vertex_t, e
     for (auto i = first; i < last; ++i) {
       auto const key = minors[i];
 
-      int at    = -1;
-      bool room = false;
-      uint32_t s_at = 0;
+      int at = -1;
       for (uint32_t s = 0; s < sectors && at < 0; ++s) {
         auto const* sk = keys + s * width;
-        bool s_room    = false;
         for (uint32_t j = 0; j < width; ++j) {
-          auto const k = sk[j];
-          if (k == key) {
-            at   = static_cast<int>(s * width + j);
-            s_at = s;
-          } else if (k == molt_slot_dead<vertex_t>) {
-            s_room = true;
-          }
+          if (sk[j] == key) { at = static_cast<int>(s * width + j); }
         }
-        if (at >= 0) { room = s_room; }
       }
 
       if (at < 0) {
@@ -738,13 +702,9 @@ __global__ static void molt_delete_grouped_kernel(molt_device_view_t<vertex_t, e
         continue;
       }
 
-      // Same rule as the per-key erase: a hole in a sector that was FULL can
-      // hide a key displaced past it, and only then is the bit needed.
-      if (!room) {
-        molt_overflow_mark(
-          view.ov, molt_overflow_index<vertex_t, edge_t>(unit), molt_overflow_displaced);
-      }
-      keys[at] = molt_slot_dead<vertex_t>;
+      // molt_slot_erased, as the per-key erase writes; see molt_erase_in_level
+      // for why the never-occupied value cannot be used here.
+      keys[at] = molt_slot_erased<vertex_t>;
       ++n_gone;
     }
 
@@ -784,14 +744,12 @@ __global__ static void molt_partition_locate_kernel(
   raft::device_span<vertex_t const> minors,
   molt_unit_t* unit_out,
   int32_t* slot_out,
-  uint8_t* mark_out,
   uint8_t* removed)
 {
   auto const step = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (auto i = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x; i < majors.size();
        i += step) {
     slot_out[i] = -1;
-    mark_out[i] = 0;
     removed[i]  = 0;
 
     auto const v    = static_cast<uint64_t>(majors[i]);
@@ -800,11 +758,9 @@ __global__ static void molt_partition_locate_kernel(
 
     molt_unit_t unit = 0;
     int32_t slot     = -1;
-    bool mark        = false;
-    if (molt_partition_find<vertex_t, edge_t>(view, desc, v, minors[i], &unit, &slot, &mark)) {
+    if (molt_partition_find<vertex_t, edge_t>(view, desc, v, minors[i], &unit, &slot)) {
       unit_out[i] = unit;
       slot_out[i] = slot;
-      mark_out[i] = mark ? uint8_t{1} : uint8_t{0};
       removed[i]  = 1;
     }
   }
@@ -815,22 +771,20 @@ __global__ static void molt_partition_locate_kernel(
  *
  * ONE THREAD PER EDGE RACES IF IT SEARCHES AND MUTATES IN THE SAME PASS. Two
  * threads erasing different keys from one bucket would see each other's fresh
- * holes: the "this sector has room" test would read a hole as space and skip the
- * displacement mark, and the early exit would conclude absent on a key still
- * sitting further along. Measured as 13 failures in the insert test the moment
- * the per-source loop was parallelised.
+ * holes, and the scan's early exit would conclude absent on a key still sitting
+ * further along. Measured as 13 failures in the insert test the moment the
+ * per-source loop was parallelised.
  *
  * So the search above runs read-only against an unmutated structure, where no
  * thread can observe another, and this pass does nothing but write. The writes
  * cannot conflict either: a key occupies exactly one slot, so every store here
- * has a distinct address, and the displacement bit is an atomic OR.
+ * has a distinct address.
  */
 template <typename vertex_t, typename edge_t>
 __global__ static void molt_partition_clear_kernel(molt_device_view_t<vertex_t, edge_t> view,
                                                    size_t n,
                                                    molt_unit_t const* unit_in,
-                                                   int32_t const* slot_in,
-                                                   uint8_t const* mark_in)
+                                                   int32_t const* slot_in)
 {
   using geometry     = molt_geometry_t<vertex_t, edge_t>;
   auto constexpr cls = geometry::multi_leaf_class;
@@ -840,12 +794,7 @@ __global__ static void molt_partition_clear_kernel(molt_device_view_t<vertex_t, 
     auto const slot = slot_in[i];
     if (slot < 0) { continue; }
 
-    auto const unit = unit_in[i];
-    if (mark_in[i] != 0) {
-      molt_overflow_mark(
-        view.ov, molt_overflow_index<vertex_t, edge_t>(unit), molt_overflow_displaced);
-    }
-    view.pool.leaf_keys(cls, unit)[slot] = molt_slot_dead<vertex_t>;
+    view.pool.leaf_keys(cls, unit_in[i])[slot] = molt_slot_erased<vertex_t>;
   }
 }
 
@@ -914,7 +863,8 @@ edge_t molt_delete_edges(raft::handle_t const& handle,
                          molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu>& graph,
                          raft::device_span<vertex_t const> majors,
                          raft::device_span<vertex_t const> minors_in,
-                         EdgeValueView ev = EdgeValueView{})
+                         EdgeValueView ev      = EdgeValueView{},
+                         double* freed_gib_out = nullptr)
 {
   CUGRAPH_EXPECTS(majors.size() == minors_in.size(),
                   "Invalid input argument: majors.size() != minors.size().");
@@ -925,33 +875,16 @@ edge_t molt_delete_edges(raft::handle_t const& handle,
   // lost the edge silently. The partitioned path below erases by tombstone
   // instead, so nothing moves; see molt_erase_in_level for why a hole cannot
   // make a later probe stop early.
+  //
+  // DELETE NO LONGER TOUCHES THE OVERFLOW RECORD, and so no longer has to
+  // allocate one. It used to force the words into existence here before the
+  // first tombstone, because a hole was safe only if its bucket carried a bit
+  // saying it had displaced something and molt_overflow_mark writes nothing when
+  // no word covers the bucket, so a delete into a graph insert had never grown
+  // dropped the record silently. molt_slot_erased carries that meaning in the
+  // slot itself, so there is nothing to record and nothing to allocate.
 
   if (majors.size() == 0) { return edge_t{0}; }
-
-  // THE DISPLACEMENT RECORD HAS TO EXIST BEFORE THE FIRST TOMBSTONE, and it is
-  // the one thing delete cannot do without. A hole is safe only because the
-  // bucket it was punched in carries a bit saying it displaced something, and
-  // molt_overflow_mark writes nothing when no word covers the bucket, so a
-  // delete into a graph that insert never grew would silently drop the record
-  // and let a later probe stop at the hole. Insert allocates these lazily at its
-  // first spill (see molt_insert_partitioned); a graph straight from the build
-  // has none, which is exactly the case 20a in molt_insert_test.cu exercises.
-  //
-  // Sized the same way insert sizes it: one word per bucket of the multi-leaf
-  // class, which is 2 B per 128 B, and zero-filled because a zero word means
-  // "nothing displaced, nothing named".
-  if (graph.has_partitioned()) {
-    using geometry        = molt_geometry_t<vertex_t, edge_t>;
-    auto constexpr stride = static_cast<size_t>(geometry::class_units(geometry::multi_leaf_class));
-    auto const want =
-      static_cast<size_t>(graph.pool().layout().units[geometry::multi_leaf_class]) / stride + 1;
-    auto& w = graph.overflow_words();
-    if (w.size() < want) {
-      auto const was = w.size();
-      w.resize(want, handle.get_stream());
-      thrust::fill(handle.get_thrust_policy(), w.begin() + was, w.end(), uint16_t{0});
-    }
-  }
 
   auto const n = majors.size();
   rmm::device_uvector<vertex_t> src(n, handle.get_stream());
@@ -1104,7 +1037,6 @@ edge_t molt_delete_edges(raft::handle_t const& handle,
     {
       rmm::device_uvector<molt_unit_t> at_unit(n_uniq, stream);
       rmm::device_uvector<int32_t> at_slot(n_uniq, stream);
-      rmm::device_uvector<uint8_t> at_mark(n_uniq, stream);
 
       auto const egrid = raft::grid_1d_thread_t(
         n_uniq, molt_delete_block_size, handle.get_device_properties().maxGridSize[0]);
@@ -1119,12 +1051,11 @@ edge_t molt_delete_edges(raft::handle_t const& handle,
           raft::device_span<vertex_t const>(dst.data(), n_uniq),
           at_unit.data(),
           at_slot.data(),
-          at_mark.data(),
           removed.data());
 
       molt_partition_clear_kernel<vertex_t, edge_t>
         <<<egrid.num_blocks, egrid.block_size, 0, stream>>>(
-          view, n_uniq, at_unit.data(), at_slot.data(), at_mark.data());
+          view, n_uniq, at_unit.data(), at_slot.data());
     }
 
     rmm::device_uvector<vertex_t> hit_src(n_src, stream);
@@ -1178,6 +1109,18 @@ edge_t molt_delete_edges(raft::handle_t const& handle,
 
   auto const total = grouped_removed + static_cast<edge_t>(thrust::reduce(
     handle.get_thrust_policy(), erased.begin(), erased.end(), uint64_t{0}));
+
+  // WHAT THE DELETE FREED, and it is capacity rather than allocation. Nothing is
+  // returned to the allocator here: the vertex still owns every bucket and every
+  // level it grew, so the pool is byte-for-byte what it was. What each erased key
+  // gives back is its slot, which molt_claim_in_level will hand to the next key
+  // that hashes there because both empty values are claimable. So the number is
+  // the key slots made reusable, and releasing any of it to the allocator is
+  // molt_reclaim's job and reported there.
+  if (freed_gib_out != nullptr) {
+    *freed_gib_out = static_cast<double>(static_cast<uint64_t>(total) * sizeof(vertex_t)) /
+                     static_cast<double>(uint64_t{1} << 30);
+  }
 
   graph.add_number_of_edges(-total);
   return total;

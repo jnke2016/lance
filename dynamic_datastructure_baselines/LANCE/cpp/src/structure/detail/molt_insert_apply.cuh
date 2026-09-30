@@ -397,15 +397,35 @@ __device__ void molt_plan_one(molt_pool_view_t<vertex_t, edge_t> const& pool,
     auto const stride = static_cast<molt_unit_t>(geometry::class_units(geometry::multi_leaf_class));
     auto const ov_tail =
       rec.ov_old_base + stride * static_cast<molt_unit_t>(rec.ov_old_n - 1);
-    // Live minimum, not slot 0, and molt_key_pad when the leaf has emptied: an
-    // over-large bound only routes more keys through the repack, which rebuilds
-    // the tree and is always correct, while a dead slot 0 reads as -1 and
-    // appends keys below the leaf's own separator (item 132).
-    auto const ov_min =
-      molt_leaf_min_live<vertex_t, edge_t>(pool, geometry::multi_leaf_class, ov_tail);
+    // Live MAXIMUM, not slot 0 and not the minimum, and molt_key_pad when the
+    // leaf has emptied: an over-large bound only routes more keys through the
+    // repack, which rebuilds the tree and is always correct, while a dead slot 0
+    // reads as -1 and appends keys below the leaf's own separator (item 132).
+    //
+    // The minimum was not a strong enough bound. It keeps the appended keys above
+    // the leaf's SEPARATOR, which is all a height-1 overflow needs, since there
+    // is no index to route through and the single leaf is scanned whole. But it
+    // lets the leaf itself fall out of order, and the repack below is a two-way
+    // merge that reads the old keys as one flat stream and requires them sorted.
+    // Fed an unsorted stream it emits unsorted leaves, and molt_build_ov then
+    // takes slot 0 of each as that leaf's separator as if it were the leaf's
+    // minimum. The resulting sibling ranges OVERLAP, so molt_ov_has_key routes a
+    // key to the last leaf whose separator is below it and every key sitting in
+    // an earlier leaf above that separator becomes unreachable -- a silent false
+    // negative that a scan cannot see, because a scan reads every overflow leaf
+    // unconditionally. Observed as a triangle undercount that only appeared once
+    // an overflow region outgrew its first leaf.
+    //
+    // Bounding by the maximum makes the append a pure extension: the batch keys
+    // arrive sorted, so a tail leaf that starts sorted stays sorted, the repack's
+    // precondition holds by construction, and slot 0 of every half it produces is
+    // genuinely that half's minimum. The price is that a batch straddling the
+    // tail's range now repacks instead of appending.
+    auto const ov_max =
+      molt_leaf_max_live<vertex_t, edge_t>(pool, geometry::multi_leaf_class, ov_tail);
     auto const ov_slack =
       (rec.ov_tail_live < slots) ? (slots - rec.ov_tail_live) : uint32_t{0};
-    auto const p = molt_lower_bound_run(keys, static_cast<uint32_t>(n_new), ov_min);
+    auto const p = molt_lower_bound_run(keys, static_cast<uint32_t>(n_new), ov_max);
     auto const fit_end = rec.n_lt + rec.n_fit;
     auto const in_fit_lt =
       (p > rec.n_lt) ? ((p < fit_end ? p : fit_end) - rec.n_lt) : uint32_t{0};

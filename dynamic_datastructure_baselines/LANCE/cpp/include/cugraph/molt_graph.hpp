@@ -298,6 +298,62 @@ inline constexpr vertex_t molt_slot_dead =
   std::is_signed_v<vertex_t> ? static_cast<vertex_t>(-1) : std::numeric_limits<vertex_t>::max();
 
 /**
+ * @brief Fill value for a slot a key was ERASED from. NOT molt_slot_dead.
+ *
+ * THE PARTITIONED PATH ONLY, and it exists for the probe's stop rule alone.
+ *
+ * A bucket scan concludes "absent" when it reaches a slot no key has ever
+ * occupied, because placement claims the lowest free slot, so an untouched slot
+ * proves the bucket was never full and therefore that nothing was ever displaced
+ * past it. One sentinel made that proof false the moment delete ran: a hole
+ * punched in a full bucket read exactly like an untouched slot, and every key
+ * displaced past it became unreachable.
+ *
+ * So the two states are separated. molt_slot_dead still means NEVER OCCUPIED and
+ * still ends the scan. This one means OCCUPIED ONCE, NOW EMPTY and does not,
+ * because it says nothing about whether the bucket was full when some other key
+ * hashed here.
+ *
+ * BOTH ARE EMPTY TO EVERY OTHER READER. Neither is a live key, so both lose
+ * molt_slot_live, and both are claimable by a later insert: molt_claim_in_level
+ * takes whichever it finds, so erased capacity comes back without a pass to
+ * reclaim it. The difference is the stop rule and nothing else.
+ *
+ * WHAT THIS REPLACED. molt_overflow_displaced was a sticky per-bucket bit that
+ * placement set when it cascaded a key past a full bucket, so the reader could
+ * be told "do not conclude here" after a delete had destroyed the fullness
+ * argument. A distinct erased value restores the argument itself, which is why
+ * the bit is gone: a last slot holding molt_slot_dead still proves the bucket
+ * was never full, delete or no delete.
+ *
+ * The value is -2 for a signed vertex_t, one below molt_slot_dead, and
+ * max() - 1 otherwise. Like the other two it is not a vertex id, so a lookup
+ * for it must answer false before reaching a bucket, which molt_lookup and
+ * molt_lookup_thread do on entry.
+ */
+template <typename vertex_t>
+inline constexpr vertex_t molt_slot_erased =
+  std::is_signed_v<vertex_t> ? static_cast<vertex_t>(-2)
+                             : static_cast<vertex_t>(std::numeric_limits<vertex_t>::max() - 1);
+
+/// Does slot value @p k hold a real key? Neither empty state does, and this is
+/// the one place that knows there are two of them.
+template <typename vertex_t>
+__host__ __device__ constexpr bool molt_slot_live(vertex_t k)
+{
+  return (k != molt_slot_dead<vertex_t>) && (k != molt_slot_erased<vertex_t>);
+}
+
+/// Can a placement claim slot value @p k? The complement of molt_slot_live over
+/// the values a bucket slot can hold, named separately because the claim is a
+/// CAS against the value it read and the two callers read differently.
+template <typename vertex_t>
+__host__ __device__ constexpr bool molt_slot_claimable(vertex_t k)
+{
+  return !molt_slot_live<vertex_t>(k);
+}
+
+/**
  * @brief Mask word for a block holding @p num_live keys packed from slot 0.
  *
  * Sibling of packed_bool_partial_mask() (packed_bool_utils.hpp), which is
@@ -1458,11 +1514,7 @@ inline constexpr molt_unit_t molt_level_window = 4;
  * are why this is not one. A per-bucket record scales with the bucket count,
  * which is frozen when the level is created and never moves again.
  *
- * TWO INDEPENDENT JOBS, in disjoint bits of the same word, and they are together
- * because both are answered by a word that arrives with a bucket read the query
- * already makes.
- *
- * Bits 0..molt_max_levels-1, THE LEVEL SET, are read off the key's LEVEL 0 home
+ * ONE JOB. Bits 0..molt_max_levels-1, THE LEVEL SET, are read off the key's LEVEL 0 home
  * bucket. Bit `l` means some key whose level-0 home is this bucket ended up in
  * level `l`. A key can only leave level 0 through its own home bucket, and the
  * thread that spills it sets the bit, so the set is a SUPERSET of the levels
@@ -1472,29 +1524,22 @@ inline constexpr molt_unit_t molt_level_window = 4;
  * over levels 1..L becomes a read of exactly the levels named, and the cost
  * stops scaling with the level count.
  *
- * Bit molt_overflow_displaced, THE STICKY DISPLACEMENT BIT, is read off every
- * bucket the walk touches and is what makes DELETE possible at all. The reader's
- * stop rule is "this bucket is not full, so nothing was ever pushed past it",
- * and it rests on molt_claim_in_level's observation that a live slot never
- * becomes dead again. Delete breaks exactly that: free a slot in a full bucket
- * and every key displaced past it becomes unreachable. So placement records the
- * displacement itself rather than inferring it from fullness, delete never
- * clears the bit, and the stop rule becomes "not full AND nothing was displaced
- * past me". Monotone, so there is nothing to maintain and no way for a delete to
- * invalidate it.
- *
  * ONLY EVER OR-ED. Nothing in here is ever cleared, by insert or by delete, so
  * the word cannot go stale in the direction that matters and no pass exists to
  * re-derive it.
+ *
+ * BIT 15 WAS molt_overflow_displaced, A SECOND JOB THIS WORD NO LONGER HAS. It
+ * was sticky, set by placement on every bucket it cascaded a key past, and read
+ * off every bucket a walk touched, because the reader's stop rule "this bucket
+ * is not full, so nothing was ever pushed past it" rests on a live slot never
+ * becoming empty again and delete broke exactly that. molt_slot_erased makes a
+ * hole distinguishable from an untouched slot, which restores the rule, so the
+ * bit is gone and with it the only reason a probe read this word off any bucket
+ * other than the key's level-0 home.
  */
-inline constexpr uint32_t molt_overflow_displaced = 15;
-
-static_assert(molt_max_levels <= molt_overflow_displaced,
-              "the level set and the displacement bit must not overlap in the overflow word");
 
 /// The word index of the bucket at @p unit. A bucket spans
-/// class_units(multi_leaf_class) units, so this is dense over buckets and the
-/// upper levels' buckets get words too, which they need for the sticky bit.
+/// class_units(multi_leaf_class) units, so this is dense over buckets.
 template <typename vertex_t, typename edge_t>
 __host__ __device__ __forceinline__ uint64_t molt_overflow_index(molt_unit_t unit)
 {

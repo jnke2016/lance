@@ -57,7 +57,7 @@ struct molt_leaf_live_count_t {
     // check exists to catch a layout that is wrong.
     edge_t n = 0;
     for (uint32_t i = 0; i < slots; ++i) {
-      if (keys[i] != molt_slot_dead<vertex_t>) { ++n; }
+      if (molt_slot_live<vertex_t>(keys[i])) { ++n; }
     }
     return n;
   }

@@ -109,7 +109,7 @@ __device__ __forceinline__ uint32_t molt_reclaim_live_mask(
 
   auto const mine = (lane < slots) ? pool.leaf_keys(geometry::multi_leaf_class, unit)[lane]
                                    : molt_slot_dead<vertex_t>;
-  return __ballot_sync(raft::warp_full_mask(), (lane < slots) && (mine != molt_slot_dead<vertex_t>));
+  return __ballot_sync(raft::warp_full_mask(), (lane < slots) && molt_slot_live<vertex_t>(mine));
 }
 
 /**
@@ -421,7 +421,7 @@ __global__ static void molt_reclaim_small_kernel(molt_pool_view_t<vertex_t, edge
       auto const slots = static_cast<uint32_t>(geometry::class_slots(cls));
       auto const* src  = pool.leaf_keys(cls, old);
       for (uint32_t s = 0; s < slots; ++s) {
-        if (src[s] == molt_slot_dead<vertex_t>) { continue; }
+        if (!molt_slot_live<vertex_t>(src[s])) { continue; }
         keys[n] = src[s];
         if (ev.present()) { vals[n] = ev.get(cls, old, s); }
         ++n;

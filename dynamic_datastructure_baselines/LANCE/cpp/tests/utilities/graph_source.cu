@@ -35,6 +35,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -294,6 +296,117 @@ void difference(raft::handle_t const& handle,
   bd = std::move(kd);
 }
 
+/**
+ * @brief A vertex drawn with probability proportional to its degree.
+ *
+ * The two endpoint arrays laid end to end contain each vertex exactly once per
+ * incident edge, so a uniform index into them IS a degree-weighted vertex
+ * draw. No prefix sum over degrees and no alias table, which is what makes
+ * this affordable at every round of the rejection loop.
+ *
+ * Both arrays and not just srcs: the list is only symmetric when the caller
+ * asked for it, so srcs alone weights a vertex by its out-degree. Spanning
+ * both weights it by total degree either way.
+ */
+struct degree_draw_t {
+  vertex_t const* srcs;
+  vertex_t const* dsts;
+  int64_t n;
+  __device__ vertex_t operator()(float u) const
+  {
+    auto const span = 2 * n;
+    auto i          = static_cast<int64_t>(u * static_cast<float>(span));
+    if (i < 0) { i = 0; }
+    if (i >= span) { i = span - 1; }
+    return (i < n) ? srcs[i] : dsts[i - n];
+  }
+};
+
+/**
+ * @brief Generate `want` edges that are not in the base, both endpoints drawn
+ * in proportion to degree.
+ *
+ * Rounds, because a degree-weighted draw collides with the base far more often
+ * than the uniform one this replaced: hub-hub pairs are both drawn frequently
+ * AND likely to already be edges, which is the same skew that makes the draw
+ * worth doing. Each round oversamples, canonicalizes, removes anything already
+ * in the base, removes anything an earlier round already accepted, and appends
+ * what is left.
+ *
+ * THE LOOP ENDS ON LACK OF PROGRESS, NOT ON A ROUND COUNT. A round is capped
+ * at 2^28 candidates so its temporaries stay bounded, which means a large
+ * batch legitimately needs many rounds: 2.8 G edges, an 80% batch of
+ * it-2004, cannot be reached in fewer than eleven even with nothing rejected.
+ * A fixed budget would therefore fail on batch size while reporting it as
+ * rejection. Stopping when a round accepts nothing separates the two, because
+ * that is the condition that actually means the draw has nowhere left to go:
+ * the graph is close to complete over the vertices with degree to draw them.
+ *
+ * Returns false rather than a short batch. A batch that silently
+ * under-delivers would be reported under the percentage it failed to reach,
+ * which is worse than a failure.
+ */
+bool generate_degree_weighted(raft::handle_t const& handle,
+                              rmm::device_uvector<vertex_t> const& base_s,
+                              rmm::device_uvector<vertex_t> const& base_d,
+                              size_t want,
+                              rmm::device_uvector<vertex_t>& bs,
+                              rmm::device_uvector<vertex_t>& bd)
+{
+  auto const policy = handle.get_thrust_policy();
+  auto const stream = handle.get_stream();
+  auto const n_base = static_cast<int64_t>(base_s.size());
+  if (n_base == 0 || want == 0) { return want == 0; }
+
+  degree_draw_t const draw{base_s.data(), base_d.data(), n_base};
+
+  for (unsigned round = 0; bs.size() < want; ++round) {
+    auto const room  = want - bs.size();
+    auto const trial = std::min<size_t>(room * 2 + 1024, size_t{1} << 28);
+    auto const before = bs.size();
+
+    rmm::device_uvector<float> ua(trial, stream);
+    rmm::device_uvector<float> ub(trial, stream);
+    raft::random::RngState rng{1u + 7919u * (round + 1u)};
+    raft::random::uniform(handle, rng, ua.data(), trial, 0.0f, 1.0f);
+    raft::random::uniform(handle, rng, ub.data(), trial, 0.0f, 1.0f);
+
+    rmm::device_uvector<vertex_t> ts(trial, stream);
+    rmm::device_uvector<vertex_t> td(trial, stream);
+    thrust::transform(policy, ua.begin(), ua.end(), ts.begin(), draw);
+    thrust::transform(policy, ub.begin(), ub.end(), td.begin(), draw);
+
+    // Self loops and repeats out, then anything the base already holds, then
+    // anything a previous round already took. The last one matters because
+    // rounds are independent draws and the same pair can come up twice.
+    canonicalize(handle, ts, td);
+    difference(handle, base_s, base_d, ts, td);
+    if (!bs.is_empty()) { difference(handle, bs, bd, ts, td); }
+    if (ts.is_empty()) { return false; }
+
+    auto const had = bs.size();
+    bs.resize(had + ts.size(), stream);
+    bd.resize(had + td.size(), stream);
+    thrust::copy(policy, ts.begin(), ts.end(), bs.begin() + had);
+    thrust::copy(policy, td.begin(), td.end(), bd.begin() + had);
+
+    // difference needs both sides sorted by (src, dst), and the next round
+    // differences against this, so the accumulator is kept sorted rather than
+    // sorted on demand. Already unique: every appended pair was just proven
+    // absent from it.
+    auto pair = thrust::make_zip_iterator(bs.begin(), bd.begin());
+    thrust::sort(policy, pair, pair + bs.size());
+    handle.sync_stream();
+
+    // A round that accepted nothing after differencing will accept nothing on
+    // the next draw either, since the draw is stationary. Bail here rather
+    // than spinning, and let the caller report how far it got.
+    if (bs.size() == before) { return false; }
+  }
+
+  return true;
+}
+
 }  // namespace
 
 EdgeList insert_batch(Source* src, double fraction)
@@ -316,21 +429,27 @@ EdgeList insert_batch(Source* src, double fraction)
       auto [s, d, ignored] = second.construct_edgelist<vertex_t>(handle);
       bs                   = std::move(s);
       bd                   = std::move(d);
+      canonicalize(handle, bs, bd);
+      difference(handle, *src->srcs, *src->dsts, bs, bd);
     } else {
-      // No second stream for a file, so draw uniform pairs. Oversample: the
-      // difference below removes collisions with the base.
-      auto const n = std::min<size_t>(want * 2 + 1024, src->srcs->size() * 2);
-      bs.resize(n, handle.get_stream());
-      bd.resize(n, handle.get_stream());
-      raft::random::RngState rng{1};
-      raft::random::uniformInt(
-        handle, rng, bs.data(), bs.size(), vertex_t{0}, src->num_vertices);
-      raft::random::uniformInt(
-        handle, rng, bd.data(), bd.size(), vertex_t{0}, src->num_vertices);
+      // A file has no second generator stream, so the batch is drawn from the
+      // base's own degree distribution: both endpoints in proportion to
+      // degree, which reproduces the one property the R-MAT draw above
+      // supplies, namely that a vertex gains new edges in proportion to the
+      // edges it already holds. The generator canonicalizes and differences
+      // per round, so nothing more is needed here. See graph_source.h.
+      if (!generate_degree_weighted(handle, *src->srcs, *src->dsts, want, bs, bd)) {
+        std::fprintf(stderr,
+                     "graph_source: could only generate %zu of the %zu edges a %.3f%% batch "
+                     "needs on a graph of %zu edges; the draw is rejecting almost everything, "
+                     "which means the graph is close to complete\n",
+                     bs.size(),
+                     want,
+                     fraction * 100.0,
+                     src->srcs->size());
+        std::abort();
+      }
     }
-
-    canonicalize(handle, bs, bd);
-    difference(handle, *src->srcs, *src->dsts, bs, bd);
 
     // Shuffle before anyone takes a prefix of this.
     //
@@ -542,8 +661,11 @@ int64_t query_init(Source* src, QueryMix mix, QueryDraw draw, int64_t n_want, un
   // verified absent from the base and from the whole batch at once. The batch
   // is the only thing inserted and nothing is deleted, so a pair absent from
   // this union is absent at every window of every percentage.
+  auto const* d_bs = src->b_srcs.get();
+  auto const* d_bd = src->b_dsts.get();
+
   auto const n_base  = static_cast<int64_t>(src->srcs->size());
-  auto const n_batch = src->b_srcs ? static_cast<int64_t>(src->b_srcs->size()) : int64_t{0};
+  auto const n_batch = d_bs ? static_cast<int64_t>(d_bs->size()) : int64_t{0};
   rmm::device_uvector<uint64_t> ever(static_cast<size_t>(n_base + n_batch), stream);
   thrust::transform(policy,
                     thrust::make_zip_iterator(src->srcs->begin(), src->dsts->begin()),
@@ -552,8 +674,8 @@ int64_t query_init(Source* src, QueryMix mix, QueryDraw draw, int64_t n_want, un
                     pack_pair_t{});
   if (n_batch > 0) {
     thrust::transform(policy,
-                      thrust::make_zip_iterator(src->b_srcs->begin(), src->b_dsts->begin()),
-                      thrust::make_zip_iterator(src->b_srcs->end(), src->b_dsts->end()),
+                      thrust::make_zip_iterator(d_bs->begin(), d_bd->begin()),
+                      thrust::make_zip_iterator(d_bs->end(), d_bd->end()),
                       ever.begin() + n_base,
                       pack_pair_t{});
   }

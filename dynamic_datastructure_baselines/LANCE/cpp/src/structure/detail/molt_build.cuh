@@ -448,10 +448,19 @@ __device__ inline bool molt_claim_in_level(molt_pool_view_t<vertex_t, edge_t> co
     auto* keys      = pool.leaf_keys(cls, unit);
     for (uint32_t i = 0; i < slots; ++i) {
       auto const slot = (first + i < slots) ? (first + i) : (first + i - slots);
-      if (keys[slot] != molt_slot_dead<vertex_t>) { continue; }
 
-      if (molt_cas_slot<vertex_t>(keys + slot, molt_slot_dead<vertex_t>, key) ==
-          molt_slot_dead<vertex_t>) {
+      // EITHER EMPTY VALUE IS FREE, and the CAS is against whichever one was
+      // read rather than against molt_slot_dead. A slot a delete erased holds
+      // molt_slot_erased, so testing only for the never-occupied value would
+      // have walked straight past every hole and left deleted capacity
+      // unusable. Claiming the lowest free slot still leaves the last slot of a
+      // sector untouched until the sector is genuinely full, which is the
+      // property the reader's stop rule rests on: reusing a hole lower down
+      // cannot disturb it.
+      auto const was = keys[slot];
+      if (molt_slot_live<vertex_t>(was)) { continue; }
+
+      if (molt_cas_slot<vertex_t>(keys + slot, was, key) == was) {
         // WHERE THE KEY LANDED, for a caller that has to put something else at
         // the same address. That is an edge property, whose value pool is shaped
         // like the key pool so the value of this key belongs at this very
@@ -465,12 +474,12 @@ __device__ inline bool molt_claim_in_level(molt_pool_view_t<vertex_t, edge_t> co
     }
 
     // Every slot was live, so this key is about to be displaced PAST this
-    // bucket, and this is the only place in the structure that knows it. The
-    // reader used to re-derive the same fact from the bucket being full, which
-    // is correct only while a live slot can never become dead again; recording
-    // it instead is what survives a delete. See molt_overflow_displaced.
-    molt_overflow_mark(ov, molt_overflow_index<vertex_t, edge_t>(unit), molt_overflow_displaced);
-
+    // bucket, and NOTHING IS RECORDED. The reader re-derives the fact from the
+    // bucket being full, which it can because a live slot never becomes the
+    // never-occupied value again: a delete writes molt_slot_erased, which is
+    // empty but does not end a scan. molt_overflow_displaced was the recorded
+    // form of the same fact, needed only while a hole was indistinguishable
+    // from an untouched slot.
     b = molt_next_bucket(b, nb, h, step, iceberg);
   }
   return false;

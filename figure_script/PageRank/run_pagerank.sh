@@ -14,6 +14,8 @@
 #   ./run_pagerank.sh --windows 5
 #   ./run_pagerank.sh --only MOLT
 #   ./run_pagerank.sh --verify            # also check the ranks against a reference
+#   ./run_pagerank.sh --graphs ../../../real-world-datasets
+#   ./run_pagerank.sh --graphs DIR --scales ""   # datasets only
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,6 +33,21 @@ EDGE_FACTOR=16
 ONLY=""
 VERIFY=""
 CAP=3600
+
+# Real-world graphs, off unless --graphs points at a directory. The base is the
+# whole file and the batch is generated from its degree distribution, which
+# needs no flag; the benchmark selects the draw from --file.
+#
+# READ REAL-WORLD PAGERANK WITH MORE CARE THAN THE COST STUDIES. A generated
+# batch reproduces the base's degree distribution but not its locality or its
+# clustering, and PageRank is one of the two studies here whose OUTPUT depends
+# on topology rather than only its cost: adding degree-weighted random edges to
+# a road network moves the ranks for a reason that belongs to the generator
+# rather than to the dataset. The runtime and iteration counts are comparable
+# across baselines on the same grown graph, which is what this study reports;
+# the ranks themselves are not a statement about the dataset. See
+# graph_source.h.
+GRAPH_DIR=""
 
 # EVERY BASELINE RUNS THE PAGERANK ITS OWN AUTHORS WROTE, so only two of the
 # three parameters can be pinned, and the third must not be.
@@ -87,12 +104,29 @@ while [ $# -gt 0 ]; do
     --only)    ONLY="$2"; shift 2 ;;
     --verify)  VERIFY="--verify"; shift ;;
     --cap)     CAP="$2"; shift 2 ;;
+    --graphs)  GRAPH_DIR="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "${LOGS}"
 STAMP="$(date +%Y%m%d_%H%M%S)"
+
+# One token per graph, R-MAT first so the synthetic ladder is on the record
+# before any dataset runs. Named GRAPHS and not TARGETS: TARGETS below is the
+# ninja target list.
+GRAPHS=""
+for s in ${SCALES}; do GRAPHS="${GRAPHS} rmat:${s}"; done
+if [ -n "${GRAPH_DIR}" ]; then
+  for f in "${GRAPH_DIR}"/*; do
+    [ -f "${f}" ] || continue
+    GRAPHS="${GRAPHS} file:${f}"
+  done
+fi
+if [ -z "${GRAPHS// /}" ]; then
+  echo "nothing to run: --scales is empty and --graphs gave no files" >&2
+  exit 2
+fi
 
 # WHICH BASELINES EXIST IS READ OFF THE SOURCE TREE, not assumed. The study is
 # being filled in one baseline at a time, and a target that has no source is a
@@ -142,11 +176,28 @@ run_one() {
   local dev="${GPU[$b]}"
   [ -n "${ONLY}" ] && [ "${ONLY}" != "${b}" ] && return 0
   warm_gpu "${dev}"
-  for s in ${SCALES}; do
+  for t in ${GRAPHS}; do
+    # One token, two shapes: R-MAT takes a scale and an edge factor, a file
+    # takes a path. The tag names the log; the collector keys on the graph=
+    # field the benchmark prints rather than on this.
+    local graph_args tag
+    case "${t}" in
+      rmat:*)
+        local s="${t#rmat:}"
+        graph_args="--rmat_scale ${s} --rmat_edge_factor ${EDGE_FACTOR}"
+        tag="s${s}"
+        ;;
+      file:*)
+        local f="${t#file:}"
+        graph_args="--file ${f}"
+        tag="$(basename "${f}")"
+        ;;
+    esac
+
     for p in ${PCTS}; do
-      local log="${LOGS}/${b}_s${s}_p${p}_${STAMP}.log"
+      local log="${LOGS}/${b}_${tag}_p${p}_${STAMP}.log"
       {
-        echo "# $(date -Is) baseline=${b} scale=${s} pct=${p} windows=${WINDOWS} device=${dev}"
+        echo "# $(date -Is) baseline=${b} graph=${tag} pct=${p} windows=${WINDOWS} device=${dev}"
         echo "# pr_delta=${PR_DELTA} pr_max_iter=${PR_MAX_ITER} pr_threshold=per-baseline"
       } > "${log}"
       if [ "${b}" = "MOLT" ]; then
@@ -155,7 +206,7 @@ run_one() {
           source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
           cd ${BUILD}
           export LD_PRELOAD=${BUILD}/libcugraph.so
-          timeout ${CAP} ./MOLT_PAGERANK_BENCH --rmat_scale ${s} --rmat_edge_factor ${EDGE_FACTOR} \
+          timeout ${CAP} ./MOLT_PAGERANK_BENCH ${graph_args} \
             --pcts \"${p}\" --windows ${WINDOWS} ${PR_FLAGS} ${LANCE_FLAGS} ${VERIFY}" >> "${log}" 2>&1
       else
         local bin="${b}_PAGERANK_BENCH"
@@ -164,11 +215,11 @@ run_one() {
         docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
           source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
           cd ${BUILD}
-          timeout ${CAP} ./${bin} --rmat_scale ${s} --rmat_edge_factor ${EDGE_FACTOR} \
+          timeout ${CAP} ./${bin} ${graph_args} \
             --pcts \"${p}\" --windows ${WINDOWS} ${PR_FLAGS} ${VERIFY}" >> "${log}" 2>&1
       fi
       echo "# exit=$? lines=$(grep -c '^PAGERANK' "${log}")" >> "${log}"
-      echo "${b} s${s} p${p} done, $(grep -c '^PAGERANK' "${log}") PAGERANK lines"
+      echo "${b} ${tag} p${p} done, $(grep -c '^PAGERANK' "${log}") PAGERANK lines"
     done
   done
 }

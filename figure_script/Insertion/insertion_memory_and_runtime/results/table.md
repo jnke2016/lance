@@ -408,33 +408,33 @@ re-measured here.
 | Gunrock         |   s23 |   80% | skipped, see run_insertion.sh |
 | faimGraph       |   s23 |   80% |                    error exit |
 | Gunrock         |   s24 |   40% | skipped, see run_insertion.sh |
-| Gunrock         |   s24 |   80% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s24 |   80% |              exceeded the cap |
+| Gunrock         |   s24 |   80% | skipped, see run_insertion.sh |
 | faimGraph       |   s24 |   80% |                    error exit |
 | Gunrock         |   s25 |   10% | skipped, see run_insertion.sh |
 | Gunrock         |   s25 |   20% | skipped, see run_insertion.sh |
-| Gunrock         |   s25 |   40% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s25 |   40% |              exceeded the cap |
+| Gunrock         |   s25 |   40% | skipped, see run_insertion.sh |
 | GPMA            |   s25 |   80% |                       SIGABRT |
-| Gunrock         |   s25 |   80% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s25 |   80% |              exceeded the cap |
+| Gunrock         |   s25 |   80% | skipped, see run_insertion.sh |
 | faimGraph       |   s25 |   80% |                    error exit |
 | Gunrock         |   s26 |   10% | skipped, see run_insertion.sh |
 | Gunrock         |   s26 |   20% | skipped, see run_insertion.sh |
 | faimGraph       |   s26 |   20% |              exceeded the cap |
-| Gunrock         |   s26 |   40% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s26 |   40% |              exceeded the cap |
+| Gunrock         |   s26 |   40% | skipped, see run_insertion.sh |
 | faimGraph       |   s26 |   40% |              exceeded the cap |
-| Hornet          |   s26 |   80% | skipped, see run_insertion.sh |
-| Gunrock         |   s26 |   80% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s26 |   80% |              exceeded the cap |
+| Gunrock         |   s26 |   80% | skipped, see run_insertion.sh |
+| Hornet          |   s26 |   80% | skipped, see run_insertion.sh |
 | faimGraph       |   s26 |   80% |                    error exit |
 | faimGraph       |   s27 |   10% |              exceeded the cap |
 | faimGraph       |   s27 |   20% |              exceeded the cap |
 | Hornet          |   s27 |   40% | skipped, see run_insertion.sh |
 | faimGraph       |   s27 |   40% |              exceeded the cap |
-| LANCE           |   s27 |   80% |                       SIGABRT |
 | Hornet          |   s27 |   80% | skipped, see run_insertion.sh |
+| LANCE           |   s27 |   80% |                       SIGABRT |
 | faimGraph       |   s27 |   80% |                    error exit |
 
 ---
@@ -660,18 +660,18 @@ edges already there.
 |-----------------|-------|-------|-------------------------------|
 | Gunrock         |   s25 |   10% | skipped, see run_insertion.sh |
 | Gunrock         |   s25 |   20% | skipped, see run_insertion.sh |
-| Gunrock         |   s25 |   40% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s25 |   40% |              exceeded the cap |
+| Gunrock         |   s25 |   40% | skipped, see run_insertion.sh |
 | GPMA            |   s25 |   80% |                       SIGABRT |
-| Gunrock         |   s25 |   80% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s25 |   80% |              exceeded the cap |
+| Gunrock         |   s25 |   80% | skipped, see run_insertion.sh |
 | faimGraph       |   s25 |   80% |              exceeded the cap |
 | Gunrock         |   s26 |   10% | skipped, see run_insertion.sh |
 | Gunrock         |   s26 |   20% | skipped, see run_insertion.sh |
-| Gunrock         |   s26 |   40% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s26 |   40% |              exceeded the cap |
+| Gunrock         |   s26 |   40% | skipped, see run_insertion.sh |
 | faimGraph       |   s26 |   40% |              exceeded the cap |
-| Hornet          |   s26 |   80% | skipped, see run_insertion.sh |
-| Gunrock         |   s26 |   80% | skipped, see run_insertion.sh |
 | GUNROCK_BIGPOOL |   s26 |   80% |              exceeded the cap |
+| Gunrock         |   s26 |   80% | skipped, see run_insertion.sh |
+| Hornet          |   s26 |   80% | skipped, see run_insertion.sh |
 | faimGraph       |   s26 |   80% |              exceeded the cap |

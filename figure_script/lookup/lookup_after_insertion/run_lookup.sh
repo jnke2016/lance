@@ -29,6 +29,8 @@
 #   ./run_lookup.sh --mixes hits --draws edge
 #   ./run_lookup.sh --only MOLT
 #   ./run_lookup.sh --queries 262144
+#   ./run_lookup.sh --graphs ../../../../real-world-datasets
+#   ./run_lookup.sh --graphs DIR --scales ""   # datasets only
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,6 +54,11 @@ EDGE_FACTOR=16
 QUERIES=1048576
 ONLY=""
 CAP=3600
+# Real-world graphs, off unless --graphs points at a directory. The base is the
+# whole file and the insertion batch is generated from its degree distribution;
+# no extra flag is needed, the benchmark selects the draw from --file. See
+# graph_source.h.
+GRAPH_DIR=""
 
 # LANCE runs with the flags every other LANCE measurement in this project
 # uses. All three lookup modes are run and each emits its own row, because
@@ -83,12 +90,29 @@ while [ $# -gt 0 ]; do
     --queries) QUERIES="$2"; shift 2 ;;
     --only)    ONLY="$2"; shift 2 ;;
     --cap)     CAP="$2"; shift 2 ;;
+    --graphs)  GRAPH_DIR="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "${LOGS}"
 STAMP="$(date +%Y%m%d_%H%M%S)"
+
+# One token per graph. R-MAT first so the synthetic ladder is on the record
+# before any dataset runs, and so an early abort still leaves the comparable
+# rows on disk.
+TARGETS=""
+for s in ${SCALES}; do TARGETS="${TARGETS} rmat:${s}"; done
+if [ -n "${GRAPH_DIR}" ]; then
+  for f in "${GRAPH_DIR}"/*; do
+    [ -f "${f}" ] || continue
+    TARGETS="${TARGETS} file:${f}"
+  done
+fi
+if [ -z "${TARGETS// /}" ]; then
+  echo "nothing to run: --scales is empty and --graphs gave no files" >&2
+  exit 2
+fi
 
 docker exec -e CUDA_VISIBLE_DEVICES=0 "${CONTAINER}" bash -lc "
   source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
@@ -132,13 +156,30 @@ run_group() {
     # starts on a device whose clocks have already dropped back.
     warm_up "${dev}"
 
-    for s in ${SCALES}; do
+    for t in ${TARGETS}; do
+      # One token, two shapes: R-MAT takes a scale and an edge factor, a file
+      # takes a path. The tag names the log; collect.py keys on the graph=
+      # field the benchmark prints rather than on this.
+      local graph_args tag
+      case "${t}" in
+        rmat:*)
+          local s="${t#rmat:}"
+          graph_args="--rmat_scale ${s} --rmat_edge_factor ${EDGE_FACTOR}"
+          tag="s${s}"
+          ;;
+        file:*)
+          local f="${t#file:}"
+          graph_args="--file ${f}"
+          tag="$(basename "${f}")"
+          ;;
+      esac
+
       for p in ${PCTS}; do
         for mx in ${MIXES}; do
           for dr in ${DRAWS}; do
-            local log="${LOGS}/${b}_s${s}_p${p}_${mx}_${dr}_${STAMP}.log"
+            local log="${LOGS}/${b}_${tag}_p${p}_${mx}_${dr}_${STAMP}.log"
             {
-              echo "# $(date -Is) baseline=${b} scale=${s} pct=${p} mix=${mx} draw=${dr}" \
+              echo "# $(date -Is) baseline=${b} graph=${tag} pct=${p} mix=${mx} draw=${dr}" \
                    "windows=${WINDOWS} queries=${QUERIES} device=${dev}"
             } > "${log}"
             if [ "${b}" = "MOLT" ]; then
@@ -146,8 +187,8 @@ run_group() {
                 source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
                 cd ${BUILD}
                 export LD_PRELOAD=${BUILD}/libcugraph.so
-                timeout ${CAP} ./MOLT_LOOKUP_BENCH --rmat_scale ${s} \
-                  --rmat_edge_factor ${EDGE_FACTOR} --pcts \"${p}\" --windows ${WINDOWS} \
+                timeout ${CAP} ./MOLT_LOOKUP_BENCH ${graph_args} \
+                  --pcts \"${p}\" --windows ${WINDOWS} \
                   --queries ${QUERIES} --lookup_mix ${mx} --lookup_draw ${dr} \
                   ${LANCE_FLAGS}" >> "${log}" 2>&1
             else
@@ -156,12 +197,12 @@ run_group() {
               docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
                 source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
                 cd ${BUILD}
-                timeout ${CAP} ./${bin} --rmat_scale ${s} \
-                  --rmat_edge_factor ${EDGE_FACTOR} --pcts \"${p}\" --windows ${WINDOWS} \
+                timeout ${CAP} ./${bin} ${graph_args} \
+                  --pcts \"${p}\" --windows ${WINDOWS} \
                   --queries ${QUERIES} --lookup_mix ${mx} --lookup_draw ${dr}" >> "${log}" 2>&1
             fi
             echo "# exit=$? lines=$(grep -c '^LOOKUP' "${log}")" >> "${log}"
-            echo "${b} s${s} p${p} ${mx}/${dr} done, $(grep -c '^LOOKUP' "${log}") LOOKUP lines"
+            echo "${b} ${tag} p${p} ${mx}/${dr} done, $(grep -c '^LOOKUP' "${log}") LOOKUP lines"
           done
         done
       done

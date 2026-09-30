@@ -54,6 +54,10 @@ Source* create_rmat(int scale, int edge_factor, int device_id, bool symmetrize);
 // Any of: Matrix Market, SNAP-style edge list, temporal edge list with a
 // timestamp column, each optionally gzipped. The format is detected from the
 // content, not the extension. See graph_file_reader.hpp.
+//
+// The whole file is the base graph. The insertion batch is generated on top of
+// it rather than carved out of it, so a row labelled with a dataset is
+// measured on that dataset and not on a subsample. See insert_batch.
 Source* create_from_file(char const* path, int device_id, bool symmetrize);
 
 void destroy(Source* src);
@@ -94,12 +98,42 @@ Csr device_csr(Source* src);
 //
 // The batch has to be genuinely new. Re-inserting edges the structure already
 // holds measures the duplicate-detection path, which is a different question
-// and far cheaper; every one of these systems short-circuits it. For R-MAT the
-// batch is drawn from a second generator stream, seed 1 against the base's
-// seed 0, and then differenced against the base so the overlap the two
-// streams share is removed. For a real-world file there is no second stream,
-// so the batch is uniform random pairs over the same vertex set, differenced
-// the same way.
+// and far cheaper; every one of these systems short-circuits it.
+//
+// R-MAT draws the batch from a second generator stream, seed 1 against the
+// base's seed 0, then differences it against the base to remove the overlap
+// the two streams share. Because it is the same generator, the batch carries
+// the base's degree skew: a vertex receives new edges in proportion to the
+// edges it already holds, which is what makes the insertion cost
+// representative. Hubs get hit, so spill, level escalation and block
+// reallocation actually fire.
+//
+// A REAL-WORLD FILE HAS NO GENERATOR BEHIND IT, so the batch is drawn from the
+// base graph's own degree distribution instead: BOTH ENDPOINTS ARE SAMPLED IN
+// PROPORTION TO DEGREE, then the batch is canonicalized and differenced
+// against the base exactly as the R-MAT one is. That reproduces the single
+// property above, which is the property the study depends on, and it leaves
+// the base as the whole file so a row labelled with a dataset is measured on
+// that dataset.
+//
+// The draw needs no prefix sum and no alias table. A uniform index into the
+// two endpoint arrays laid end to end yields a vertex with probability
+// proportional to its degree, because a vertex appears there exactly once per
+// incident edge.
+//
+// WHAT WAS WRONG BEFORE: a uniform draw over the VERTEX SET, which gives every
+// vertex the same expected number of new edges. On a skewed graph almost every
+// new edge then lands on a degree-1 vertex and almost none on a hub, so the
+// paths this study exists to measure are never reached.
+//
+// WHAT THIS IS NOT: real new edges. A degree-weighted pair joins two vertices
+// with no regard for locality, so the batch has the base's degree distribution
+// but not its clustering or its assortativity, and on a road network the new
+// edges are not geographically plausible. That does not affect what the cost
+// studies measure, since insertion and scan cost depend on WHICH vertices
+// receive edges rather than on whether the edge is topologically sensible. It
+// does affect a study whose OUTPUT depends on topology, so a PageRank or a
+// triangle count over the grown graph should be read with that in mind.
 //
 // Cached per Source, so the largest fraction requested is generated once and
 // smaller ones are prefixes of it.

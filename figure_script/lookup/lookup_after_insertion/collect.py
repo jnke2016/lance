@@ -9,7 +9,7 @@ A row whose ok flag is 0 is not a slow lookup, it is a wrong one: the results
 disagreed with an answer that was known before the query ran, so the row says
 nothing about speed and is kept out of the tables and listed separately.
 
-Cells are keyed on (baseline, scale, pct, mix, draw, window) and logs are
+Cells are keyed on (baseline, graph, pct, mix, draw, window) and logs are
 ordered by mtime, so re-running a cell supersedes it rather than competing
 with it. Filename order is not used: "a later log wins" is a statement about
 time, and the footprint experiment had exactly that bug.
@@ -45,9 +45,18 @@ def parse(line):
     return {k: g.get(k, "").strip('"') for k in FIELDS}
 
 
-def scale_of(graph):
+# A SECTION IS ONE GRAPH, AND THE GRAPH IS WHAT THE BENCHMARK SAYS IT BUILT.
+# This used to parse `rmat s(\d+)` out of the graph field and skip the row when
+# it did not match, so every real-world measurement in logs/ was silently
+# dropped and no dataset could reach a table.
+def graph_of(row):
+    return row.get("graph", "?")
+
+
+# R-MAT in scale order first, then the datasets alphabetically.
+def section_order(graph):
     m = re.search(r"rmat s(\d+)", graph)
-    return int(m.group(1)) if m else None
+    return (0, int(m.group(1)), "") if m else (1, 0, graph)
 
 
 def render(rows):
@@ -70,23 +79,22 @@ def main():
             if not line.startswith("LOOKUP"):
                 continue
             r = parse(line)
-            s = scale_of(r["graph"])
-            if s is None:
-                continue
-            r["scale"] = str(s)
+            s = graph_of(r)
+            r["graph"] = s
             r["source_log"] = log.name
             rows[(r["baseline"], s, r["pct"], r["mix"], r["draw"], r["w"])] = r
 
     with open(RESULTS / "results.tsv", "w") as f:
-        f.write("\t".join(["source_log", "scale"] + FIELDS) + "\n")
-        for k in sorted(rows, key=lambda k: (k[0], k[1], float(k[2]), k[3], k[4], int(k[5]))):
+        f.write("\t".join(["source_log"] + FIELDS) + "\n")
+        for k in sorted(rows, key=lambda k: (k[0], section_order(k[1]), float(k[2]),
+                                             k[3], k[4], int(k[5]))):
             r = rows[k]
-            f.write("\t".join([r["source_log"], r["scale"]] + [r[x] for x in FIELDS]) + "\n")
+            f.write("\t".join([r["source_log"]] + [r[x] for x in FIELDS]) + "\n")
 
     good = {k: v for k, v in rows.items() if v.get("ok") == "1"}
     bad = {k: v for k, v in rows.items() if v.get("ok") != "1"}
 
-    scales = sorted({k[1] for k in good})
+    graphs = sorted({k[1] for k in good}, key=section_order)
     pcts = sorted({float(k[2]) for k in good})
     mixes = [m for m in ("hits", "misses", "mixed") if any(k[3] == m for k in good)]
     draws = [d for d in ("edge", "vertex") if any(k[4] == d for k in good)]
@@ -113,7 +121,7 @@ def main():
            "different operations, and a number without it invites comparing "
            "an index against the absence of one.\n"]
 
-    for s in scales:
+    for s in graphs:
         for dr in draws:
             for mx in mixes:
                 table = [[""] + [f"{p:g}%" for p in pcts]]
@@ -125,10 +133,11 @@ def main():
                     if any(c != "n/a" for c in row[1:]):
                         table.append(row)
                 if len(table) > 1:
-                    out.append(f"\n## Scale {s}, {mx}, {dr}-uniform: ns per query\n")
+                    out.append(f"\n## {s}, {mx}, "
+                               f"{dr}-uniform: ns per query\n")
                     out.append(render(table))
 
-        # The mechanism each row used, once per scale, rather than repeated in
+        # The mechanism each row used, once per graph, rather than repeated in
         # every table above.
         mech = [["baseline", "mechanism", "index_ms at the last window"]]
         for n in names:
@@ -140,13 +149,13 @@ def main():
             if v:
                 mech.append([LABEL.get(n, n), v["mechanism"], f"{float(v['index_ms']):.2f}"])
         if len(mech) > 1:
-            out.append(f"\n## Scale {s}: how each row answered a query\n")
+            out.append(f"\n## {s}: how each row answered a query\n")
             out.append(render(mech))
 
     if bad:
         out.append("\n---\n\n## Rows excluded, the lookup returned wrong answers\n")
-        t = [["baseline", "scale", "pct", "mix", "draw", "w", "wrong", "of"]]
-        for k in sorted(bad, key=lambda k: (k[0], k[1], float(k[2]))):
+        t = [["baseline", "graph", "pct", "mix", "draw", "w", "wrong", "of"]]
+        for k in sorted(bad, key=lambda k: (k[0], section_order(k[1]), float(k[2]))):
             v = bad[k]
             t.append([LABEL.get(k[0], k[0]), str(k[1]), k[2], k[3], k[4], k[5],
                       v.get("wrong", "?"), v.get("queries", "?")])

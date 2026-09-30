@@ -1011,25 +1011,23 @@ __device__ __forceinline__ int molt_bucket_probe_sectored(
   auto const sectors   = molt_bucket_sectors<vertex_t, edge_t>(true);
   auto const width     = slots / sectors;
 
-  // THE DISPLACEMENT BIT IS WHAT MAKES THIS SAFE ONCE DELETE EXISTS. Stopping at
-  // the first sector with room is sound only while a slot that filled stays
-  // filled: a hole punched by delete in sector 2 would otherwise end the scan
-  // there and hide a key sitting in sector 3 that was displaced past both. The
-  // bit says this bucket displaced something, so when it is set every sector is
-  // scanned and the answer is never "concluded here".
-  auto const i    = molt_overflow_index<vertex_t, edge_t>(unit);
-  auto const disp = ov.covers(i) && (((ov.at(i) >> molt_overflow_displaced) & 1u) != 0u);
-
+  // STOPPING AT THE FIRST SECTOR WITH ROOM IS SAFE, and it is the two empty
+  // values that make it so. molt_sector_probe_thread reports miss_stop on the
+  // never-occupied value alone, and a delete writes the erased value instead, so
+  // a hole punched in sector 2 does not end the scan and a key displaced into
+  // sector 3 is still found. This used to need molt_overflow_displaced, a sticky
+  // bit placement set so the reader could be told to distrust its own stop rule;
+  // separating the two empty states restores the rule and removes the bucket
+  // read the bit cost every probe.
   auto s = molt_sector_of_product<vertex_t, edge_t>(h, sectors);
   for (uint32_t k = 0; k < sectors; ++k) {
     auto const r = molt_sector_probe_thread<vertex_t, edge_t>(pool, unit, s, width, key);
     if (r == molt_bucket_hit) { return molt_bucket_hit; }
-    if ((r == molt_bucket_miss_stop) && !disp) { return molt_bucket_miss_stop; }
+    if (r == molt_bucket_miss_stop) { return molt_bucket_miss_stop; }
     s = (s + 1u < sectors) ? (s + 1u) : 0u;
   }
 
-  // Either every sector was full, or one had room but this bucket has displaced
-  // a key past it. Both mean the walk is not finished here.
+  // Every sector was full, so the walk is not finished here.
   return molt_bucket_full;
 }
 
@@ -1122,37 +1120,27 @@ struct molt_level_home_t {
 };
 
 /**
- * @brief May the walk stop here? The rule that replaces "the bucket is full".
+ * @brief May the walk stop here? "This bucket was never full", and nothing else.
  *
- * The old rule inferred displacement from fullness, which is sound only while a
- * live slot can never become dead again. That is why delete refuses a
- * partitioned graph today: freeing one slot in a full bucket would make every
- * key displaced past it unreachable, silently. Here the displacement is READ
- * rather than inferred, from a bit placement set and nothing ever clears, so a
- * delete cannot invalidate it.
+ * The rule infers displacement from fullness, which is sound because a slot that
+ * a key has occupied never returns to the never-occupied value: delete writes
+ * molt_slot_erased, which is empty to a claim but is not what miss_stop is
+ * reported on. So a bucket reporting miss_stop still proves it was never full
+ * and therefore never pushed a key onward, delete or no delete.
  *
- * Without a word the answer falls back to the fullness rule exactly as before,
- * which is what lets the array lag the pool and what makes the whole mechanism
- * droppable.
+ * It used to be a CONJUNCTION with molt_overflow_displaced, a sticky bit
+ * placement set on any bucket it cascaded past, because a hole and an untouched
+ * slot were the same value and the argument above was false. The bit had to be
+ * conjoined rather than trusted alone, since the build cascades through the same
+ * molt_claim_in_level with no word to write to. Both the bit and the bucket read
+ * it needed are gone.
  */
 template <typename vertex_t, typename edge_t>
 __device__ __forceinline__ bool molt_walk_stops(molt_overflow_view_t const& ov,
                                                 molt_unit_t unit,
                                                 int r)
 {
-  if (r == molt_bucket_hit) { return false; }
-
-  // A CONJUNCTION, not a replacement, and the difference is a silent wrong
-  // answer. The build cascades through the same molt_claim_in_level but with no
-  // word to write to, so a build-placed key can be displaced past a bucket that
-  // carries no displacement bit. Trusting the bit alone stops the walk there and
-  // loses the key. Conjoining is also strictly more conservative than the old
-  // rule on its own, which is what lets the words lag the pool by a batch.
-  auto const i = molt_overflow_index<vertex_t, edge_t>(unit);
-  if (r != molt_bucket_miss_stop) { return false; }
-  if (!ov.covers(i)) { return true; }
-
-  return ((ov.at(i) >> molt_overflow_displaced) & 1u) == 0u;
+  return r == molt_bucket_miss_stop;
 }
 
 /// The level set off the key's LEVEL 0 home bucket, or 0 when no word covers it.
@@ -1514,15 +1502,52 @@ __device__ vertex_t molt_leaf_min_live(molt_pool_view_t<vertex_t, edge_t> const&
   // did, so callers that use it as an over-large bound are unaffected.
   // SKIPS a dead slot rather than stopping at it, because the sector rule can
   // leave a hole before live keys further into the bucket. It must still never
-  // FOLD a dead slot into the minimum: molt_slot_dead is -1 for a signed
-  // vertex_t and compares below every real key, so a separator taken from it
-  // would not be a lower bound and a later lookup would miss silently.
+  // FOLD an empty slot into the minimum: BOTH empty values are negative for a
+  // signed vertex_t and compare below every real key, so a separator taken from
+  // one would not be a lower bound and a later lookup would miss silently. Hence
+  // molt_slot_live, which is the test that knows there are two of them.
   auto best = molt_key_pad<vertex_t>;
   for (uint32_t i = 0; i < slots; ++i) {
-    if (keys[i] == molt_slot_dead<vertex_t>) { continue; }
+    if (!molt_slot_live<vertex_t>(keys[i])) { continue; }
     if (keys[i] < best) { best = keys[i]; }
   }
   return best;
+}
+
+/// The largest live key of a leaf, the counterpart of molt_leaf_min_live and
+/// read the same way, by skipping both empty values rather than stopping at one.
+///
+/// The minimum is what a SEPARATOR needs, because a separator has to be a lower
+/// bound on the subtree below it. The maximum is what an in-place APPEND needs:
+/// a leaf that is only ever extended above its own maximum stays sorted, and a
+/// repack that later splits it can take slot 0 of each half as that half's
+/// separator and get disjoint ranges. Appending merely above the MINIMUM keeps
+/// the leaf's separator honest while letting the leaf itself fall out of order,
+/// which is invisible while the overflow is a single leaf and becomes a silent
+/// false negative the moment a split gives it a sibling.
+///
+/// An empty leaf answers molt_key_pad, the same as the minimum does, which for
+/// this caller is the safe direction: it admits nothing and routes everything
+/// through the repack.
+template <typename vertex_t, typename edge_t>
+__device__ vertex_t molt_leaf_max_live(molt_pool_view_t<vertex_t, edge_t> const& pool,
+                                       uint32_t c,
+                                       molt_unit_t unit)
+{
+  using geometry   = molt_geometry_t<vertex_t, edge_t>;
+  auto const slots = static_cast<uint32_t>(geometry::class_slots(c));
+  auto const* keys = pool.leaf_keys(c, unit);
+
+  bool any     = false;
+  vertex_t max = vertex_t{};
+  for (uint32_t i = 0; i < slots; ++i) {
+    if (!molt_slot_live<vertex_t>(keys[i])) { continue; }
+    if (!any || (keys[i] > max)) {
+      max = keys[i];
+      any = true;
+    }
+  }
+  return any ? max : molt_key_pad<vertex_t>;
 }
 
 /**
@@ -1589,7 +1614,7 @@ __device__ uint32_t molt_leaf_live(molt_pool_view_t<vertex_t, edge_t> const& poo
   // was over at most 32 words the caller has just touched.
   uint32_t n = 0;
   for (uint32_t i = 0; i < slots; ++i) {
-    if (keys[i] != molt_slot_dead<vertex_t>) { ++n; }
+    if (molt_slot_live<vertex_t>(keys[i])) { ++n; }
   }
   return n;
 }
@@ -1606,7 +1631,7 @@ __device__ uint32_t molt_leaf_live_warp(molt_pool_view_t<vertex_t, edge_t> const
   using geometry   = molt_geometry_t<vertex_t, edge_t>;
   auto const slots = static_cast<uint32_t>(geometry::class_slots(c));
   auto const alive =
-    (lane < slots) && (pool.leaf_keys(c, unit)[lane] != molt_slot_dead<vertex_t>);
+    (lane < slots) && molt_slot_live<vertex_t>(pool.leaf_keys(c, unit)[lane]);
   return static_cast<uint32_t>(__popc(__ballot_sync(raft::warp_full_mask(), alive)));
 }
 
@@ -1973,9 +1998,10 @@ __device__ bool molt_lookup(molt_device_view_t<vertex_t, edge_t> const& view,
 
   auto const lane = static_cast<uint32_t>(threadIdx.x % raft::warp_size());
 
-  // See molt_lookup_thread: dead slots hold molt_key_pad, so this one value has
-  // to be rejected before any leaf compare (requirement 134).
-  if (key == molt_slot_dead<vertex_t>) { return false; }
+  // See molt_lookup_thread: BOTH empty values have to be rejected before any
+  // leaf compare, or a query for one would match the emptiness itself
+  // (requirement 134).
+  if (!molt_slot_live<vertex_t>(key)) { return false; }
 
   auto const desc = view.descriptors[v];
 
@@ -2098,11 +2124,12 @@ __device__ bool molt_lookup_thread(molt_device_view_t<vertex_t, edge_t> const& v
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
 
-  // The one key the padding contract cannot answer: dead slots hold
-  // molt_key_pad, so asking for it would match padding. It is not a vertex id,
-  // so no edge can hold it either, and false is the true answer (requirement
-  // 134). One compare against a constant, off the critical path.
-  if (key == molt_slot_dead<vertex_t>) { return false; }
+  // THE TWO KEYS THE PADDING CONTRACT CANNOT ANSWER: an empty slot holds
+  // molt_slot_dead or molt_slot_erased, so asking for either would match the
+  // emptiness. Neither is a vertex id, so no edge can hold them and false is the
+  // true answer (requirement 134). Two compares against constants, off the
+  // critical path.
+  if (!molt_slot_live<vertex_t>(key)) { return false; }
 
   auto const desc = view.descriptors[v];
 
@@ -2270,7 +2297,7 @@ __device__ edge_t molt_emit_leaf(molt_pool_view_t<vertex_t, edge_t> const& pool,
   // longer waits on a separate mask load to know whether to issue.
   auto const mine   = (lane < slots) ? pool.leaf_keys(size_class, unit)[lane]
                                      : molt_slot_dead<vertex_t>;
-  auto const live   = (lane < slots) && (mine != molt_slot_dead<vertex_t>);
+  auto const live   = (lane < slots) && molt_slot_live<vertex_t>(mine);
   auto const ballot = __ballot_sync(raft::warp_full_mask(), live);
 
   if (live && store) {
@@ -2341,7 +2368,7 @@ __device__ void molt_emit_leaf_run(molt_pool_view_t<vertex_t, edge_t> const& poo
   // `n_live` stays in the signature because the caller's exclusive scan is
   // built from it and the two must agree.
   auto const mine  = pool.leaf_keys(size_class, unit)[lane];
-  auto const alive = (mine != molt_slot_dead<vertex_t>);
+  auto const alive = molt_slot_live<vertex_t>(mine);
   auto const mask  = __ballot_sync(raft::warp_full_mask(), alive);
   if (!alive) { return; }
 
