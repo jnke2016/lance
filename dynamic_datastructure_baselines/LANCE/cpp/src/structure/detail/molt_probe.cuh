@@ -1688,13 +1688,19 @@ __device__ bool molt_ov_has_key_warp(molt_pool_view_t<vertex_t, edge_t> const& p
   return molt_leaf_has_key<vertex_t, edge_t>(pool, geometry::multi_leaf_class, unit, key, lane);
 }
 
+/// @p store false walks without writing, for a scan benchmark that wants the
+/// traversal alone; see the note above molt_range. The count is unaffected,
+/// and so is the traffic: liveness is the key itself (requirement 134), so
+/// every key load still feeds the ballot that produces the count and nothing
+/// the walk reads becomes dead.
 template <typename vertex_t, typename edge_t>
 __device__ edge_t molt_emit_leaf(molt_pool_view_t<vertex_t, edge_t> const& pool,
                                  uint32_t size_class,
                                  molt_unit_t unit,
                                  raft::device_span<vertex_t> out,
                                  edge_t at,
-                                 uint32_t lane);
+                                 uint32_t lane,
+                                 bool store = true);
 
 // Overflow leaves: index children whose units sit outside the frozen body
 // (52e). The reserved root slot is not a child. Height 2 is one node; taller
@@ -1723,7 +1729,8 @@ __device__ edge_t molt_emit_overflow(molt_device_view_t<vertex_t, edge_t> const&
                                      raft::device_span<vertex_t> out,
                                      edge_t at,
                                      uint32_t lane,
-                                     bool only_outside_body = true)
+                                     bool only_outside_body = true,
+                                     bool store             = true)
 {
   using geometry    = molt_geometry_t<vertex_t, edge_t>;
   using child_t     = typename geometry::child_t;
@@ -1778,7 +1785,7 @@ __device__ edge_t molt_emit_overflow(molt_device_view_t<vertex_t, edge_t> const&
       // Insert does not keep leaves consecutive, so the non-overflow caller
       // walks every child (insert: "Extract walks every child").
       if (!only_outside_body || !molt_unit_in_body<vertex_t, edge_t>(u, base, body_n)) {
-        count = molt_emit_leaf(view.pool, cls, u, out, count, lane);
+        count = molt_emit_leaf(view.pool, cls, u, out, count, lane, store);
       }
     } else {
       ++top;
@@ -2250,7 +2257,8 @@ __device__ edge_t molt_emit_leaf(molt_pool_view_t<vertex_t, edge_t> const& pool,
                                  molt_unit_t unit,
                                  raft::device_span<vertex_t> out,
                                  edge_t at,
-                                 uint32_t lane)
+                                 uint32_t lane,
+                                 bool store)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
 
@@ -2265,7 +2273,7 @@ __device__ edge_t molt_emit_leaf(molt_pool_view_t<vertex_t, edge_t> const& pool,
   auto const live   = (lane < slots) && (mine != molt_slot_dead<vertex_t>);
   auto const ballot = __ballot_sync(raft::warp_full_mask(), live);
 
-  if (live) {
+  if (live && store) {
     auto const rank = __popc(ballot & ~(raft::warp_full_mask() << lane));
     out[at + rank]  = mine;
   }
@@ -2279,18 +2287,19 @@ __device__ edge_t molt_emit_ov(molt_pool_view_t<vertex_t, edge_t> const& pool,
                                uint32_t ov_h,
                                raft::device_span<vertex_t> out,
                                edge_t at,
-                               uint32_t lane)
+                               uint32_t lane,
+                               bool store = true)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
   if (ov_h <= 1) {
-    return molt_emit_leaf(pool, geometry::multi_leaf_class, unit, out, at, lane);
+    return molt_emit_leaf(pool, geometry::multi_leaf_class, unit, out, at, lane, store);
   }
   auto const* ks = pool.node_keys(unit);
   auto const* ch = pool.node_child(unit);
   for (uint32_t i = 0; i < geometry::fanout; ++i) {
     if (ks[i] == molt_key_pad<vertex_t>) { continue; }
     at = molt_emit_ov<vertex_t, edge_t>(
-      pool, static_cast<molt_unit_t>(ch[i]), ov_h - 1, out, at, lane);
+      pool, static_cast<molt_unit_t>(ch[i]), ov_h - 1, out, at, lane, store);
   }
   return at;
 }
@@ -2316,7 +2325,8 @@ __device__ void molt_emit_leaf_run(molt_pool_view_t<vertex_t, edge_t> const& poo
                                    uint32_t n_live,
                                    raft::device_span<vertex_t> out,
                                    edge_t at,
-                                   uint32_t lane)
+                                   uint32_t lane,
+                                   bool store = true)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
 
@@ -2338,7 +2348,9 @@ __device__ void molt_emit_leaf_run(molt_pool_view_t<vertex_t, edge_t> const& poo
   auto const rank = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
   if (rank >= n_live) { return; }
 
-  out[at + static_cast<edge_t>(rank)] = mine;
+  // The ballot above is what keeps the key load alive when the store is off:
+  // it is a warp intrinsic, so the load that feeds it is never dead.
+  if (store) { out[at + static_cast<edge_t>(rank)] = mine; }
 }
 
 /**
@@ -2357,7 +2369,8 @@ template <typename vertex_t, typename edge_t>
 __device__ edge_t molt_emit_leaf_thread(molt_pool_view_t<vertex_t, edge_t> const& pool,
                                         uint32_t size_class,
                                         molt_unit_t unit,
-                                        raft::device_span<vertex_t> out)
+                                        raft::device_span<vertex_t> out,
+                                        bool store = true)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
 
@@ -2367,10 +2380,13 @@ __device__ edge_t molt_emit_leaf_thread(molt_pool_view_t<vertex_t, edge_t> const
   // Stops at the first pad rather than testing a mask bit per slot: the live
   // slots are a dense prefix (requirements 132, 134), so this both reads fewer
   // slots than the class and needs no second load.
+  // The loop condition is the key itself, so turning the store off leaves the
+  // load and the trip count exactly as they were.
   edge_t count = 0;
   for (uint32_t i = 0; i < slots; ++i) {
     if (keys[i] == molt_slot_dead<vertex_t>) { break; }
-    out[count++] = keys[i];
+    if (store) { out[count] = keys[i]; }
+    ++count;
   }
 
   return count;
@@ -2407,7 +2423,8 @@ __device__ inline edge_t molt_emit_run_warp(molt_pool_view_t<vertex_t, edge_t> c
                                             uint32_t n,
                                             raft::device_span<vertex_t> out,
                                             edge_t at,
-                                            uint32_t lane)
+                                            uint32_t lane,
+                                            bool store = true)
 {
   using geometry    = molt_geometry_t<vertex_t, edge_t>;
   auto const cls    = geometry::multi_leaf_class;
@@ -2431,7 +2448,8 @@ __device__ inline edge_t molt_emit_run_warp(molt_pool_view_t<vertex_t, edge_t> c
                          __shfl_sync(raft::warp_full_mask(), mine, j),
                          out,
                          count + static_cast<edge_t>(__shfl_sync(raft::warp_full_mask(), at_j, j)),
-                         lane);
+                         lane,
+                         store);
     }
 
     count += static_cast<edge_t>(total);
@@ -2463,18 +2481,27 @@ __device__ inline edge_t molt_emit_run_warp(molt_pool_view_t<vertex_t, edge_t> c
  *
  * @p out must have room for `degree(v)` keys. Returns how many were written,
  * which is the number the caller should compare against the degree.
+ *
+ * @p store false walks the same storage and returns the same count without
+ * writing, which is how the scan benchmark times the traversal alone rather
+ * than the traversal plus a materialisation policy. It is a runtime flag and
+ * not a template parameter on purpose: the value is warp-uniform and sits
+ * behind a 128 B load, so the branch is free, while a second instantiation of
+ * this whole chain is not. With @p store false @p out is never indexed and may
+ * be empty.
  */
 template <typename vertex_t, typename edge_t>
 __device__ edge_t molt_range(molt_device_view_t<vertex_t, edge_t> const& view,
                              vertex_t v,
-                             raft::device_span<vertex_t> out)
+                             raft::device_span<vertex_t> out,
+                             bool store = true)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
 
   auto const lane = static_cast<uint32_t>(threadIdx.x % raft::warp_size());
 
   if (view.is_inline(v)) {
-    if (lane == 0) {
+    if (lane == 0 && store) {
       auto const loc = view.descriptors[v].locator;
       out[0]         = molt_inline_key<vertex_t>(loc, 0);
       if (molt_degree_of(view.descriptors[v]) == 2) { out[1] = molt_inline_key<vertex_t>(loc, 1); }
@@ -2488,7 +2515,7 @@ __device__ edge_t molt_range(molt_device_view_t<vertex_t, edge_t> const& view,
   if (height == 0) { return edge_t{0}; }
   if (height == 1) {
     return molt_emit_leaf(
-      view.pool, molt_size_class(locator), molt_root(locator), out, edge_t{0}, lane);
+      view.pool, molt_size_class(locator), molt_root(locator), out, edge_t{0}, lane, store);
   }
 
   // Requirement 136. One contiguous run per level, and every run's base and
@@ -2507,12 +2534,12 @@ __device__ edge_t molt_range(molt_device_view_t<vertex_t, edge_t> const& view,
                          : root;
 
     auto count = molt_emit_run_warp<vertex_t, edge_t>(
-      view.pool, base0, static_cast<uint32_t>(nb), out, edge_t{0}, lane);
+      view.pool, base0, static_cast<uint32_t>(nb), out, edge_t{0}, lane, store);
 
     for (uint32_t i = 1; i < levels; ++i) {
       auto const lvl = view.growth.level_at(root, i);
       count          = molt_emit_run_warp<vertex_t, edge_t>(
-        view.pool, lvl.base, static_cast<uint32_t>(lvl.buckets), out, count, lane);
+        view.pool, lvl.base, static_cast<uint32_t>(lvl.buckets), out, count, lane, store);
     }
     return count;
   }
@@ -2521,13 +2548,13 @@ __device__ edge_t molt_range(molt_device_view_t<vertex_t, edge_t> const& view,
 
   if (!molt_has_overflow(locator)) {
     return molt_emit_overflow(
-      view, locator, molt_unit_t{0}, uint32_t{0}, out, edge_t{0}, lane, false);
+      view, locator, molt_unit_t{0}, uint32_t{0}, out, edge_t{0}, lane, false, store);
   }
 
   auto const body = molt_body_of_warp(view.pool, view.descriptors[v], lane);
 
   edge_t count = molt_emit_run_warp<vertex_t, edge_t>(
-    view.pool, body.base, body.n, out, edge_t{0}, lane);
+    view.pool, body.base, body.n, out, edge_t{0}, lane, store);
 
   auto const root = molt_root(locator);
   return molt_emit_ov<vertex_t, edge_t>(
@@ -2536,7 +2563,8 @@ __device__ edge_t molt_range(molt_device_view_t<vertex_t, edge_t> const& view,
     molt_ov_height_of<vertex_t, edge_t>(view.pool, root),
     out,
     count,
-    lane);
+    lane,
+    store);
 }
 
 // ---------------------------------------------------------------------------
@@ -2603,6 +2631,16 @@ __global__ static void molt_lookup_thread_kernel(molt_device_view_t<vertex_t, ed
   }
 }
 
+/// v's slice of a CSR-shaped key buffer, from the offsets either side of it.
+template <typename vertex_t, typename edge_t>
+__device__ inline raft::device_span<vertex_t> molt_row_of(
+  raft::device_span<edge_t const> offsets, raft::device_span<vertex_t> keys, size_t v)
+{
+  auto const first = offsets[v];
+  return raft::device_span<vertex_t>(keys.data() + first,
+                                     static_cast<size_t>(offsets[v + 1] - first));
+}
+
 // one warp per vertex over a LIST of vertices, for the large bin of the range
 // decomposition. Same body as molt_range_kernel with the vertex indirected
 template <typename vertex_t, typename edge_t>
@@ -2610,7 +2648,8 @@ __global__ static void molt_range_warp_bin_kernel(molt_device_view_t<vertex_t, e
                                                   raft::device_span<vertex_t const> vertices,
                                                   raft::device_span<edge_t const> offsets,
                                                   raft::device_span<vertex_t> keys,
-                                                  raft::device_span<edge_t> counts)
+                                                  raft::device_span<edge_t> counts,
+                                                  bool store = true)
 {
   // size_t, NOT unsigned: a warp per vertex over 2^27 vertices is 2^25 blocks, so
   // blockIdx.x * blockDim.x reaches 2^32 and wraps, and the last blocks then
@@ -2621,14 +2660,13 @@ __global__ static void molt_range_warp_bin_kernel(molt_device_view_t<vertex_t, e
   size_t idx      = tid / raft::warp_size();
 
   while (idx < vertices.size()) {
-    auto const v     = vertices[idx];
-    auto const first = offsets[v];
+    auto const v = vertices[idx];
+    // The row is derived from the offsets only when it will be written. A walk
+    // reads neither `offsets` nor `keys`, so the pass is the traversal alone.
+    auto const row = store ? molt_row_of<vertex_t, edge_t>(offsets, keys, v)
+                           : raft::device_span<vertex_t>{};
 
-    auto const written =
-      molt_range(view,
-                 v,
-                 raft::device_span<vertex_t>(keys.data() + first,
-                                            static_cast<size_t>(offsets[v + 1] - first)));
+    auto const written = molt_range(view, v, row, store);
 
     if (lane == 0) { counts[v] = written; }
 
@@ -2643,32 +2681,35 @@ __global__ static void molt_range_thread_bin_kernel(molt_device_view_t<vertex_t,
                                                     raft::device_span<vertex_t const> vertices,
                                                     raft::device_span<edge_t const> offsets,
                                                     raft::device_span<vertex_t> keys,
-                                                    raft::device_span<edge_t> counts)
+                                                    raft::device_span<edge_t> counts,
+                                                    bool store = true)
 {
   size_t idx = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x;
 
   while (idx < vertices.size()) {
-    auto const v     = vertices[idx];
-    auto const first = offsets[v];
+    auto const v = vertices[idx];
 
     if (view.is_inline(v)) {
       auto const loc = view.descriptors[v].locator;
-      keys[first]    = molt_inline_key<vertex_t>(loc, 0);
-      if (molt_degree_of(view.descriptors[v]) == 2) {
-        keys[first + 1] = molt_inline_key<vertex_t>(loc, 1);
+      if (store) {
+        auto const first = offsets[v];
+        keys[first]      = molt_inline_key<vertex_t>(loc, 0);
+        if (molt_degree_of(view.descriptors[v]) == 2) {
+          keys[first + 1] = molt_inline_key<vertex_t>(loc, 1);
+        }
       }
       counts[v] = static_cast<edge_t>(molt_degree_of(view.descriptors[v]));
     } else {
       auto const locator = view.descriptors[v].locator;
-      counts[v] =
-        (molt_height(locator) == 0)
-          ? edge_t{0}
-          : molt_emit_leaf_thread(
-              view.pool,
-              molt_size_class(locator),
-              molt_root(locator),
-              raft::device_span<vertex_t>(keys.data() + first,
-                                         static_cast<size_t>(offsets[v + 1] - first)));
+      auto const row     = store ? molt_row_of<vertex_t, edge_t>(offsets, keys, v)
+                                 : raft::device_span<vertex_t>{};
+      counts[v]          = (molt_height(locator) == 0)
+                             ? edge_t{0}
+                             : molt_emit_leaf_thread(view.pool,
+                                              molt_size_class(locator),
+                                              molt_root(locator),
+                                              row,
+                                              store);
     }
 
     idx += static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -2680,7 +2721,8 @@ template <typename vertex_t, typename edge_t>
 __global__ static void molt_range_kernel(molt_device_view_t<vertex_t, edge_t> view,
                                          raft::device_span<edge_t const> offsets,
                                          raft::device_span<vertex_t> keys,
-                                         raft::device_span<edge_t> counts)
+                                         raft::device_span<edge_t> counts,
+                                         bool store = true)
 {
   // size_t, NOT unsigned: a warp per vertex over 2^27 vertices is 2^25 blocks, so
   // blockIdx.x * blockDim.x reaches 2^32 and wraps, and the last blocks then
@@ -2691,14 +2733,11 @@ __global__ static void molt_range_kernel(molt_device_view_t<vertex_t, edge_t> vi
   size_t idx      = tid / raft::warp_size();
 
   while (idx < counts.size()) {
-    auto const v     = static_cast<vertex_t>(idx);
-    auto const first = offsets[idx];
+    auto const v   = static_cast<vertex_t>(idx);
+    auto const row = store ? molt_row_of<vertex_t, edge_t>(offsets, keys, idx)
+                           : raft::device_span<vertex_t>{};
 
-    auto const written = molt_range(
-      view,
-      v,
-      raft::device_span<vertex_t>(keys.data() + first,
-                                 static_cast<size_t>(offsets[idx + 1] - first)));
+    auto const written = molt_range(view, v, row, store);
 
     if (lane == 0) { counts[idx] = written; }
 
@@ -2932,6 +2971,12 @@ rmm::device_uvector<edge_t> molt_compute_degrees(
  * @p do_expensive_check compares what each warp wrote against the degree it was
  * given room for. Cheap in work and one synchronisation, which is why it is a
  * flag rather than always on.
+ *
+ * @p store false is the WALK: the same two kernels over the same buckets, with
+ * no key written and no key buffer allocated, so the returned `keys` is empty.
+ * It exists so a benchmark can time the traversal without also timing a
+ * materialisation policy, and it is only honest as a measurement because the
+ * count still comes out right — pass @p counts_out to get it and check it.
  */
 /// is this vertex small enough to give one thread?
 /// Height 0 goes here too: it writes nothing and a warp would be pure overhead
@@ -2957,84 +3002,150 @@ struct molt_range_is_small_t {
   }
 };
 
+/**
+ * @brief Everything molt_extract_launch needs, and everything it must not pay for.
+ *
+ * SPLIT OUT SO THE SCAN CAN BE TIMED ON ITS OWN. The offsets prefix scan, the
+ * host read that sizes the key buffer, its allocation, and the partition into
+ * the thread and warp bins are all per-VERTEX work done before a single bucket
+ * is read. Hornet reports the same class of work as `index_ms`, so leaving it
+ * inside LANCE's scan compared a traversal against a traversal plus a prepass.
+ *
+ * One plan serves BOTH sinks: the walk and the materialising pass launch from
+ * the same offsets and the same bins, so the only difference between their two
+ * timings is the store.
+ */
 template <typename vertex_t, typename edge_t>
-std::tuple<rmm::device_uvector<edge_t>, rmm::device_uvector<vertex_t>> molt_extract_adjacency(
+struct molt_extract_plan_t {
+  rmm::device_uvector<edge_t> offsets;
+  rmm::device_uvector<vertex_t> keys;
+  rmm::device_uvector<edge_t> counts;
+  rmm::device_uvector<vertex_t> small;
+  rmm::device_uvector<vertex_t> large;
+  size_t num_small{0};
+  size_t num_large{0};
+
+  explicit molt_extract_plan_t(rmm::cuda_stream_view stream)
+    : offsets(0, stream), keys(0, stream), counts(0, stream), small(0, stream), large(0, stream)
+  {
+  }
+};
+
+template <typename vertex_t, typename edge_t>
+molt_extract_plan_t<vertex_t, edge_t> molt_extract_prepare(
   raft::handle_t const& handle,
   molt_device_view_t<vertex_t, edge_t> view,
-  bool do_expensive_check    = false,
-  uint32_t thread_class      = molt_range_thread_class)
+  bool store            = true,
+  uint32_t thread_class = molt_range_thread_class)
 {
   auto const num_vertices = view.descriptors.size();
 
-  rmm::device_uvector<edge_t> offsets(num_vertices + 1, handle.get_stream());
+  molt_extract_plan_t<vertex_t, edge_t> plan(handle.get_stream());
+  plan.offsets.resize(num_vertices + 1, handle.get_stream());
 
   thrust::transform_exclusive_scan(handle.get_thrust_policy(),
                                    thrust::make_counting_iterator(size_t{0}),
                                    thrust::make_counting_iterator(num_vertices + 1),
-                                   offsets.begin(),
+                                   plan.offsets.begin(),
                                    molt_degree_t<vertex_t, edge_t>{view.descriptors},
                                    edge_t{0},
                                    thrust::plus<edge_t>{});
 
   // the output size has to reach the host to be allocated, exactly as
-  // expand_sparse_offsets() does for the same reason (misc_utils.cuh:103)
+  // expand_sparse_offsets() does for the same reason (misc_utils.cuh:103). A
+  // plan built for a walk alone allocates no key buffer and so does not need
+  // the size on the host either.
   edge_t num_edges{0};
-  raft::update_host(&num_edges, offsets.data() + num_vertices, 1, handle.get_stream());
-  handle.sync_stream();
+  if (store) {
+    raft::update_host(&num_edges, plan.offsets.data() + num_vertices, 1, handle.get_stream());
+    handle.sync_stream();
+  }
 
-  rmm::device_uvector<vertex_t> keys(static_cast<size_t>(num_edges), handle.get_stream());
-  rmm::device_uvector<edge_t> counts(num_vertices, handle.get_stream());
-
-  auto const offsets_view = raft::device_span<edge_t const>(offsets.data(), offsets.size());
-  auto const keys_view    = raft::device_span<vertex_t>(keys.data(), keys.size());
-  auto const counts_view  = raft::device_span<edge_t>(counts.data(), counts.size());
+  plan.keys.resize(static_cast<size_t>(num_edges), handle.get_stream());
+  plan.counts.resize(num_vertices, handle.get_stream());
 
   if (num_vertices > 0) {
     // One partition pass, then a launch per bin. The alternative is one launch
     // that filters on the descriptor and lets the wrong-bin warps exit, which
     // costs no memory but spends block scheduling on them — and block scheduling
     // is the thing molt_probe_num_blocks just showed to be worth 6x.
-    rmm::device_uvector<vertex_t> small(num_vertices, handle.get_stream());
-    rmm::device_uvector<vertex_t> large(num_vertices, handle.get_stream());
+    plan.small.resize(num_vertices, handle.get_stream());
+    plan.large.resize(num_vertices, handle.get_stream());
 
     auto const ends = thrust::partition_copy(
       handle.get_thrust_policy(),
       thrust::make_counting_iterator(vertex_t{0}),
       thrust::make_counting_iterator(static_cast<vertex_t>(num_vertices)),
-      small.begin(),
-      large.begin(),
+      plan.small.begin(),
+      plan.large.begin(),
       molt_range_is_small_t<vertex_t, edge_t>{
         view.descriptors, thread_class, view.inline_low_degree});
 
-    auto const num_small = static_cast<size_t>(thrust::distance(small.begin(), ends.first));
-    auto const num_large = static_cast<size_t>(thrust::distance(large.begin(), ends.second));
-
-    if (num_small > 0) {
-      auto const grid = raft::grid_1d_thread_t(
-        num_small, molt_probe_block_size, handle.get_device_properties().maxGridSize[0]);
-
-      molt_range_thread_bin_kernel<vertex_t, edge_t>
-        <<<grid.num_blocks, grid.block_size, 0, handle.get_stream()>>>(
-          view,
-          raft::device_span<vertex_t const>(small.data(), num_small),
-          offsets_view,
-          keys_view,
-          counts_view);
-    }
-
-    if (num_large > 0) {
-      raft::grid_1d_warp_t grid(
-        num_large, molt_probe_block_size, handle.get_device_properties().maxGridSize[0]);
-
-      molt_range_warp_bin_kernel<vertex_t, edge_t>
-        <<<grid.num_blocks, grid.block_size, 0, handle.get_stream()>>>(
-          view,
-          raft::device_span<vertex_t const>(large.data(), num_large),
-          offsets_view,
-          keys_view,
-          counts_view);
-    }
+    plan.num_small = static_cast<size_t>(thrust::distance(plan.small.begin(), ends.first));
+    plan.num_large = static_cast<size_t>(thrust::distance(plan.large.begin(), ends.second));
   }
+
+  return plan;
+}
+
+/// The two bin kernels and nothing else. @p store false walks without writing;
+/// the counts come out the same either way, which is what makes the walk
+/// checkable rather than merely fast.
+template <typename vertex_t, typename edge_t>
+void molt_extract_launch(raft::handle_t const& handle,
+                         molt_device_view_t<vertex_t, edge_t> view,
+                         molt_extract_plan_t<vertex_t, edge_t>& plan,
+                         bool store = true)
+{
+  auto const offsets_view =
+    raft::device_span<edge_t const>(plan.offsets.data(), plan.offsets.size());
+  auto const keys_view   = raft::device_span<vertex_t>(plan.keys.data(), plan.keys.size());
+  auto const counts_view = raft::device_span<edge_t>(plan.counts.data(), plan.counts.size());
+
+  if (plan.num_small > 0) {
+    auto const grid = raft::grid_1d_thread_t(
+      plan.num_small, molt_probe_block_size, handle.get_device_properties().maxGridSize[0]);
+
+    molt_range_thread_bin_kernel<vertex_t, edge_t>
+      <<<grid.num_blocks, grid.block_size, 0, handle.get_stream()>>>(
+        view,
+        raft::device_span<vertex_t const>(plan.small.data(), plan.num_small),
+        offsets_view,
+        keys_view,
+        counts_view,
+        store);
+  }
+
+  if (plan.num_large > 0) {
+    raft::grid_1d_warp_t grid(
+      plan.num_large, molt_probe_block_size, handle.get_device_properties().maxGridSize[0]);
+
+    molt_range_warp_bin_kernel<vertex_t, edge_t>
+      <<<grid.num_blocks, grid.block_size, 0, handle.get_stream()>>>(
+        view,
+        raft::device_span<vertex_t const>(plan.large.data(), plan.num_large),
+        offsets_view,
+        keys_view,
+        counts_view,
+        store);
+  }
+}
+
+template <typename vertex_t, typename edge_t>
+std::tuple<rmm::device_uvector<edge_t>, rmm::device_uvector<vertex_t>> molt_extract_adjacency(
+  raft::handle_t const& handle,
+  molt_device_view_t<vertex_t, edge_t> view,
+  bool do_expensive_check                 = false,
+  uint32_t thread_class                   = molt_range_thread_class,
+  bool store                              = true,
+  rmm::device_uvector<edge_t>* counts_out = nullptr)
+{
+  auto plan = molt_extract_prepare<vertex_t, edge_t>(handle, view, store, thread_class);
+  molt_extract_launch<vertex_t, edge_t>(handle, view, plan, store);
+
+  auto offsets = std::move(plan.offsets);
+  auto keys    = std::move(plan.keys);
+  auto counts  = std::move(plan.counts);
 
   if (do_expensive_check) {
     auto degrees = molt_compute_degrees<vertex_t, edge_t>(handle, view.descriptors);
@@ -3046,6 +3157,8 @@ std::tuple<rmm::device_uvector<edge_t>, rmm::device_uvector<vertex_t>> molt_extr
                     "Invalid input argument: the body-run range recovered a different number of "
                     "neighbours than the descriptor's degree.");
   }
+
+  if (counts_out != nullptr) { *counts_out = std::move(counts); }
 
   return std::make_tuple(std::move(offsets), std::move(keys));
 }

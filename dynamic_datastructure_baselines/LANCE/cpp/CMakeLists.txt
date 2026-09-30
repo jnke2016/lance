@@ -365,6 +365,8 @@ if(BUILD_TESTS)
 
     ConfigureBaselineBench(MOLT_FOOTPRINT_BENCH tests/benchmarks/molt_footprint_bench.cu)
     ConfigureBaselineBench(MOLT_INSERTION_BENCH tests/benchmarks/molt_insert_bench.cu)
+    ConfigureBaselineBench(MOLT_SCAN_BENCH tests/benchmarks/molt_scan_bench.cu)
+    ConfigureBaselineBench(MOLT_LOOKUP_BENCH tests/benchmarks/molt_lookup_bench.cu)
 
     # Diagnostic: reports which vertices an insertion batch actually touches.
     ConfigureBaselineBench(BATCH_PROFILE tests/benchmarks/batch_profile.cu)
@@ -382,7 +384,11 @@ if(BUILD_TESTS)
     # sees the CCCL the rest of this build compiles against.
     set(IPDPS_INC_hornet
         "${IPDPS_BASELINE_ROOT}/hornet/hornet/include"
-        "${IPDPS_BASELINE_ROOT}/hornet/xlib/include")
+        "${IPDPS_BASELINE_ROOT}/hornet/xlib/include"
+        # hornetsnest and its primitives, which hold forAllEdges and the
+        # BinarySearch load balancer the scan benchmark times.
+        "${IPDPS_BASELINE_ROOT}/hornet/hornetsnest/include"
+        "${IPDPS_BASELINE_ROOT}/hornet/primitives")
     set(IPDPS_INC_custinger
         "${IPDPS_BASELINE_ROOT}/cuStinger/include"
         "${IPDPS_BASELINE_ROOT}/cuStinger/externals/stx-btree/include"
@@ -526,6 +532,22 @@ if(BUILD_TESTS)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_fp}")
             ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_FOOTPRINT_BENCH ${_fp})
         endif()
+        set(_scan "tests/benchmarks/${_bl}_scan_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_scan}")
+            ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_SCAN_BENCH ${_scan})
+            if(IPDPS_ARCH_${_bl})
+                set_target_properties(${_BL}_SCAN_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
+            endif()
+        endif()
+        set(_lk "tests/benchmarks/${_bl}_lookup_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_lk}")
+            ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_LOOKUP_BENCH ${_lk})
+            if(IPDPS_ARCH_${_bl})
+                set_target_properties(${_BL}_LOOKUP_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
+            endif()
+        endif()
         set(_ins "tests/benchmarks/${_bl}_insert_bench.cu")
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_ins}")
             ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_INSERTION_BENCH ${_ins})
@@ -550,10 +572,35 @@ if(BUILD_TESTS)
     # it use this one.
     set(_gins "tests/benchmarks/gunrock_insert_bench.cu")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_gins}")
-        # Overridable so the smallest pool that clears the failing cells can be
-        # found rather than assumed: 8 is 1 GiB, 9 is 2 GiB, 10 is 4 GiB.
+        # The pool doubles per increment, so there is nothing between these:
+        # 8 is 1 GiB, 9 is 2, 10 is 4, 11 is 8.
+        #
+        # 11, chosen as one size that covers every cell rather than a
+        # different binary per scale, so Gunrock's rows all come from the same
+        # build. Measured on the scan study, where a pool that is too small
+        # does not slow down but stops: the cell's window never completes and
+        # no further line is emitted.
+        #
+        #   scale 25:  1 GiB stalls from 10% up. 2 GiB clears 10% and 20% and
+        #              stalls at 40%. 4 GiB clears 40% and reaches window 9 of
+        #              80%.
+        #   scale 26:  8 GiB completes windows steadily at 80%, the worst cell,
+        #              at about 23 s each, which is inside the sweep's cap.
+        #
+        # The allocation is eager, so all 8 GiB lands in Gunrock's footprint on
+        # every cell. That is accepted here because this study measures scan
+        # time; see the footprint study for Gunrock's memory.
+        #
+        # The insertion study's GUNROCK_BIGPOOL rows were taken at 9 and would
+        # need re-running to sit beside numbers from this default.
+        #
+        # A -D override is CACHED and therefore beats this default on every
+        # later configure of the same build directory, including the plain
+        # `cmake ..` that run_scan.sh issues. After experimenting with a size,
+        # pass the intended one explicitly or delete the cache entry; do not
+        # assume a bare reconfigure returns to the default.
         if(NOT IPDPS_GUNROCK_LOG_MEM_BLOCKS)
-          set(IPDPS_GUNROCK_LOG_MEM_BLOCKS 9)
+          set(IPDPS_GUNROCK_LOG_MEM_BLOCKS 11)
         endif()
         set(IPDPS_DEF_gunrock_bigpool ${IPDPS_DEF_gunrock}
             SLABHASH_LOG_NUM_MEM_BLOCKS=${IPDPS_GUNROCK_LOG_MEM_BLOCKS})
@@ -565,6 +612,34 @@ if(BUILD_TESTS)
         if(IPDPS_ARCH_gunrock)
             set_target_properties(GUNROCK_BIGPOOL_INSERTION_BENCH
                 PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
+        endif()
+
+        # The same second binary for the scan study, for the same reason. The
+        # scan pipeline inserts a window before every scan, so it meets the
+        # pool exactly where the insertion study does: plain GUNROCK completes
+        # scale 25 at 0.1% and 1% and hangs from 10% upward, while the larger
+        # pool clears 10% and 20%.
+        set(_gscan "tests/benchmarks/gunrock_scan_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_gscan}")
+            ConfigureBaselineExperiment(gunrock_bigpool GUNROCK_BIGPOOL
+                                        GUNROCK_BIGPOOL_SCAN_BENCH ${_gscan})
+            if(IPDPS_ARCH_gunrock)
+                set_target_properties(GUNROCK_BIGPOOL_SCAN_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
+            endif()
+        endif()
+
+        # And the same for the lookup study. It drives the identical insertion
+        # pipeline, a window before every query batch, so it meets the pool at
+        # exactly the point the other two do.
+        set(_glk "tests/benchmarks/gunrock_lookup_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_glk}")
+            ConfigureBaselineExperiment(gunrock_bigpool GUNROCK_BIGPOOL
+                                        GUNROCK_BIGPOOL_LOOKUP_BENCH ${_glk})
+            if(IPDPS_ARCH_gunrock)
+                set_target_properties(GUNROCK_BIGPOOL_LOOKUP_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
+            endif()
         endif()
     endif()
 

@@ -69,6 +69,15 @@ void computeWorkKernel(HornetDevice              hornet,
     }
 }
 
+// NOTE: MODIFIED FROM THE ORIGINAL. Added so the host can size the grid from
+// the same compile-time constant the kernels below consume items by; see
+// BinarySearch.i.cuh for why the runtime query is not interchangeable.
+template<unsigned BLOCK_SIZE, typename vid_t>
+__global__
+void itemsPerBlockKernel(int* out) {
+    *out = static_cast<int>(xlib::smem_per_block<vid_t, BLOCK_SIZE>());
+}
+
 template<unsigned BLOCK_SIZE,
          typename HornetDevice, typename Operator, typename vid_t>
 __global__

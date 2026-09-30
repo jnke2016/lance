@@ -2132,10 +2132,29 @@ void get_nbrlist_offset(SIZE_TYPE *nbrlist_len, SIZE_TYPE *offset, SIZE_TYPE siz
     cErr(cudaFree(d_temp_storage));
 }
 
+/* NOTE: MODIFIED FROM THE ORIGINAL. One parameter added, `store`, which
+ * defaults to true; it guards only the three lines that write into nbr_list
+ * and v_list. Every existing caller, query_rpma included, omits it and so
+ * compiles to exactly the original kernel.
+ *
+ * Reason: the scan study reports two numbers per structure, the walk and the
+ * walk plus the write, because an analytic such as PageRank enumerates every
+ * edge without materialising a list, while the 1-hop primitive is defined as
+ * returning one. Without this flag LPMA could only be measured with the write
+ * included, which is not comparable with the baselines that can be walked.
+ *
+ * One consequence, recorded rather than hidden: with `store` false the value
+ * array is no longer read, because values are used only in the output here
+ * (the liveness test against VALUE_NONE is commented out upstream). The walk
+ * therefore touches keys and not payload, which is also what the other
+ * baselines' walks do.
+ *
+ * Original signature ended: KEY_TYPE *constraint, VALUE_PTR v_list
+ */
 __global__
 void get_nbrlist_kernel(KEY_PTR keys[], VALUE_PTR values[], SIZE_TYPE *query_srcs, SIZE_TYPE *nbr_list, SIZE_TYPE *nbrlist_offset, \
     SIZE_TYPE *nbrlist_len, SIZE_TYPE *csr_idx, SIZE_TYPE *csr_lane, SIZE_TYPE srcs_num, SIZE_TYPE total_nbrlist_len, SIZE_TYPE tree_height, \
-    KEY_TYPE *constraint, VALUE_PTR v_list) {
+    KEY_TYPE *constraint, VALUE_PTR v_list, bool store = true) {
 
     SIZE_TYPE global_idx = blockDim.x * blockIdx.x + threadIdx.x;
     for (SIZE_TYPE i = global_idx; i < total_nbrlist_len; i += (gridDim.x * blockDim.x)) {
@@ -2170,11 +2189,20 @@ void get_nbrlist_kernel(KEY_PTR keys[], VALUE_PTR values[], SIZE_TYPE *query_src
         SIZE_TYPE nbr = (nbr_and_time & DST_MASK) >> DST_SHIFT;
         SIZE_TYPE time = nbr_and_time & TIME_MASK;
 
+        // MODIFIED: the three stores below are guarded by `store`. Original:
+        //   if (nbr == NBR_END || (time >= lb && time <= ub)) {
+        //           nbr_list[i] = nbr;
+        //           v_list[i] = values[idx][lane];
+        //   }
+        //   else
+        //           nbr_list[i] = SIZE_NONE;
         if (nbr == NBR_END || (/*values[idx][lane] != VALUE_NONE &&*/time >= lb && time <= ub)) {
-        	nbr_list[i] = nbr;
-		v_list[i] = values[idx][lane];
+        	if (store) {
+        		nbr_list[i] = nbr;
+        		v_list[i] = values[idx][lane];
+        	}
 	}
-        else
+        else if (store)
         	nbr_list[i] = SIZE_NONE;
     }
 }

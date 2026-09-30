@@ -202,12 +202,29 @@ namespace faimGraphGeneral
 
 	//------------------------------------------------------------------------------
 	//
+	/* NOTE: MODIFIED FROM THE ORIGINAL. One parameter added, `store`, which
+	 * defaults to true; it guards the single line that writes a neighbour into
+	 * `adjacency` and nothing else. Every existing caller omits it and so
+	 * compiles to exactly the original kernel.
+	 *
+	 * Reason: the scan study reports two numbers per structure, the walk and
+	 * the walk plus the write, because an analytic such as PageRank enumerates
+	 * every edge without ever materialising a list, while the 1-hop primitive
+	 * is defined as returning one. Without this flag faimGraph could only be
+	 * measured with the write included, which is not comparable with the
+	 * baselines that can be walked.
+	 *
+	 * Original signature:
+	 *   __global__ void d_faimGraphToCSR(MemoryManager*, memory_t*, vertex_t*,
+	 *                                    vertex_t*, int page_size)
+	 */
 	template <typename VertexDataType, typename EdgeDataType>
 	__global__ void d_faimGraphToCSR(MemoryManager* memory_manager,
 										memory_t* memory,
 										vertex_t* adjacency,
 										vertex_t* offset,
-										int page_size)
+										int page_size,
+										bool store = true)
 	{
 		int tid = threadIdx.x + blockIdx.x*blockDim.x;
 		if (tid >= memory_manager->next_free_vertex_index)
@@ -236,7 +253,9 @@ namespace faimGraphGeneral
 			vertex_t adj_dest = adjacency_iterator.getDestination();
 			if(adj_dest != DELETIONMARKER)
 			{
-				adjacency[offset_index + j] = adj_dest;
+				// MODIFIED: guarded by `store`. Original: adjacency[offset_index + j] = adj_dest;
+				if(store)
+					adjacency[offset_index + j] = adj_dest;
 				j += 1;
 			}  
 			adjacency_iterator.advanceIterator(i, edges_per_page, memory, page_size, memory_manager->start_index);

@@ -78,6 +78,49 @@ struct Args {
   // compile-time one so the same binary produces both, and off means no
   // kernel of molt_profile.h is ever launched.
   bool profile{false};
+
+  // Scan benchmarks only: check the enumerated adjacency against the input
+  // edge list itself, rather than only against the counts the structure
+  // reports. Off by default because it sorts both sides.
+  bool verify{false};
+
+  // Scan benchmarks only: the cumulative ladder of batch percentages and how
+  // many windows each one is cut into. One run walks the whole ladder on one
+  // structure; see scan_stages.h.
+  char const* pcts{nullptr};
+  int windows{10};
+
+  // LANCE scan only: enumerate from the per-vertex binned form, which needs no
+  // index at all, or from the flat bucket work list, which must be rebuilt
+  // after every spill. Both produce the same output. Binned by default,
+  // because the list cost 46 ms against a 4 ms scan at scale 24 and bought
+  // nothing measurable on R-MAT; --scan_work 1 keeps the ablation available.
+  bool scan_work{false};
+
+  // Lookup benchmarks only. The query set is the experiment rather than a
+  // parameter of it: hits exercise a probe to a successful termination while
+  // misses force every structure to its worst path, and drawing a query from
+  // the edge list weights its vertex by degree where drawing from the vertex
+  // set weights the long tail. The two draws reverse the ordering of the
+  // baselines that scan a neighbour list, so both are run.
+  //
+  //   --lookup_mix   hits | misses | mixed        (mixed is 50/50, shuffled)
+  //   --lookup_draw  edge | vertex
+  //   --queries      how many, fixed rather than a fraction of the graph so
+  //                  a batch time is comparable across percentages
+  char const* lookup_mix{"mixed"};
+  char const* lookup_draw{"edge"};
+  int64_t queries{1 << 20};
+
+  // LANCE lookup only: which decomposition answers the batch. The three are
+  // not a tuning ladder, they are different trades, so "all" runs each and
+  // emits a row per mode. See molt_lookup_mode_t in molt_probe.cuh.
+  //
+  //   thread  one thread per query, 32x the queries in flight
+  //   warp    one warp per query, lowest latency for a single query
+  //   level   one thread per level, four lanes per query
+  char const* lookup_mode{"all"};
+
 };
 
 inline Args parse(int argc, char** argv)
@@ -114,6 +157,22 @@ inline Args parse(int argc, char** argv)
       a.stream_hot = std::atof(val());
     } else if (eq("--profile")) {
       a.profile = true;
+    } else if (eq("--verify")) {
+      a.verify = true;
+    } else if (eq("--lookup_mix")) {
+      a.lookup_mix = val();
+    } else if (eq("--lookup_draw")) {
+      a.lookup_draw = val();
+    } else if (eq("--queries")) {
+      a.queries = std::atoll(val());
+    } else if (eq("--lookup_mode")) {
+      a.lookup_mode = val();
+    } else if (eq("--pcts") && i + 1 < argc) {
+      a.pcts = argv[++i];
+    } else if (eq("--windows") && i + 1 < argc) {
+      a.windows = std::atoi(argv[++i]);
+    } else if (eq("--scan_work") && i + 1 < argc) {
+      a.scan_work = std::atoi(argv[++i]) != 0;
     }
   }
   return a;

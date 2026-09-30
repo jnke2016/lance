@@ -28,6 +28,21 @@ template void faimGraph<VERTEXDATATYPE, VERTEXUPDATETYPE, EDGEDATATYPE, EDGEUPAT
 template std::unique_ptr<aimGraphCSR> faimGraph < VERTEXDATATYPE, VERTEXUPDATETYPE, EDGEDATATYPE, EDGEUPATETYPE > ::verifyMatrixStructure(std::unique_ptr<MemoryManager>& memory_manager, vertex_t vertex_offset, vertex_t number_vertices); \
 template bool faimGraph<VERTEXDATATYPE, VERTEXUPDATETYPE, EDGEDATATYPE, EDGEUPATETYPE>::compareGraphs(std::unique_ptr<CSRMatrix>& csr_matrix, std::unique_ptr<aimGraphCSR>& verify_graph, bool duplicate_check);
 
+/* NOTE: MODIFIED FROM THE ORIGINAL. One explicit instantiation added, of the
+ * page-walk kernel that verifyGraphStructure already launches. Nothing else
+ * is changed and no existing instantiation is touched, so a build that does
+ * not reference the kernel is byte-for-byte the original.
+ *
+ * Reason: verifyGraphStructure is the only public way to reach the walk, and
+ * around the one kernel launch it copies the offsets to the host, mallocs a
+ * host buffer for the whole adjacency, and copies every edge back over PCIe
+ * (faimGraph.cuh:840). Timing it measures a device-to-host transfer of the
+ * entire graph rather than faimGraph traversing. The scan benchmark launches
+ * the kernel itself, which needs the symbol to exist.
+ */
+#define FAIMGRAPHTOCSR(VERTEXDATATYPE, EDGEDATATYPE) \
+template __global__ void faimGraphGeneral::d_faimGraphToCSR<VERTEXDATATYPE, EDGEDATATYPE>(MemoryManager* memory_manager, memory_t* memory, vertex_t* adjacency, vertex_t* offset, int page_size, bool store);
+
 #define FAIMGRAPHMEMMAN(VERTEXDATATYPE) \
 template size_t MemoryManager::numberEdgesInMemory<VERTEXDATATYPE>(vertex_t* d_neighbours_count, bool return_count); \
 template size_t MemoryManager::numberEdgesInMemory<VERTEXDATATYPE>(vertex_t* d_neighbours_count, vertex_t vertex_offset, vertex_t number_vertices, bool return_count); \
@@ -140,3 +155,7 @@ INSTANTIATE_MATRIX_TEMPLATES(VertexData, VertexUpdate, EdgeDataMatrixSOA, EdgeDa
 INSTANTIATE_VERTEX_TEMPLATES(VertexData, VertexUpdate)
 INSTANTIATE_VERTEX_TEMPLATES(VertexDataWeight, VertexUpdateWeight)
 INSTANTIATE_VERTEX_TEMPLATES(VertexDataSemantic, VertexUpdateSemantic)
+
+// See the note above FAIMGRAPHTOCSR. Only the configuration the scan
+// benchmark builds is instantiated.
+FAIMGRAPHTOCSR(VertexData, EdgeData)

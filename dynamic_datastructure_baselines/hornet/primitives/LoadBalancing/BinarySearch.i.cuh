@@ -63,8 +63,31 @@ void BinarySearch::apply(HornetClass& hornet,
     //             "BinarySearch: paramenter is not an instance of Hornet Class");
     d_work.resize(num_vertices + 1);
     prefixsum.resize(num_vertices + 1);
-    int ITEMS_PER_BLOCK = xlib::DeviceProperty
-                          ::smem_per_block<vid_t>(BLOCK_SIZE);
+    // NOTE: MODIFIED FROM THE ORIGINAL.
+    //
+    // The grid was sized from a RUNTIME shared-memory query while
+    // binarySearchKernel consumes items according to a COMPILE-TIME one,
+    // xlib::smem_per_block<vid_t, BLOCK_SIZE>(), which reads an architecture
+    // table indexed by __CUDA_ARCH__. On an architecture the table does not
+    // know, the two disagree, the grid is sized for more items per block than
+    // any block actually takes, and the tail of the work list is never
+    // visited. Measured on sm_120: every scan returned exactly 96% of the
+    // edges, at scale 16 through 22 alike, 61,648,896 of 64,216,041 at s22.
+    //
+    // The kernel's own constant is therefore read back once from the device
+    // and used to size the grid, so the launch covers exactly what the blocks
+    // consume. The original two lines are kept below.
+    //
+    //   int ITEMS_PER_BLOCK = xlib::DeviceProperty
+    //                         ::smem_per_block<vid_t>(BLOCK_SIZE);
+    static int ITEMS_PER_BLOCK = 0;
+    if (ITEMS_PER_BLOCK == 0) {
+        int* d_ipb = nullptr;
+        cudaMalloc(&d_ipb, sizeof(int));
+        kernel::itemsPerBlockKernel<BLOCK_SIZE, vid_t><<< 1, 1 >>>(d_ipb);
+        cudaMemcpy(&ITEMS_PER_BLOCK, d_ipb, sizeof(int), cudaMemcpyDeviceToHost);
+        cudaFree(d_ipb);
+    }
     const auto DYN_SMEM_SIZE = ITEMS_PER_BLOCK * sizeof(vid_t);
     //assert(num_vertices < _work_size && "BinarySearch (work queue) too small");
 

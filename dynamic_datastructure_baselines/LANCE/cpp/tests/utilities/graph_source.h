@@ -135,6 +135,44 @@ int  stream_init(Source* src, double fraction, int n_windows, double hot);
 EdgeList stream_window(Source* src, int w);
 EdgeList host_stream_window(Source* src, int w);
 
+// LOOKUP: a fixed set of point queries, "is edge (u,v) present", with the
+// answer known in advance so a correctness check needs no structure to
+// compare against.
+//
+// WHY THE ANSWER IS CONSTANT ACROSS THE PIPELINE. A hit is drawn from the
+// BASE graph and a miss is verified absent from the base AND from the whole
+// insertion batch, so neither can change its answer as windows land: nothing
+// is ever deleted, and the batch is the only thing inserted. One query set
+// therefore has one expected answer at every window and for every baseline,
+// which is what makes the check exact rather than a comparison against
+// another structure's opinion.
+//
+// THE DRAW IS THE EXPERIMENT. Sampling the edge list uniformly weights a
+// vertex by its degree and so concentrates on hubs; sampling the vertex set
+// uniformly concentrates on the long tail, which at edge factor 16 is mostly
+// degree 1. The two orderings for a baseline that scans a neighbour list are
+// opposite, so both are run rather than one being chosen.
+enum class QueryMix  { hits, misses, mixed };   // mixed is 50/50, interleaved
+enum class QueryDraw { edge_uniform, vertex_uniform };
+
+// Generates `n` queries and caches them. Returns the number actually
+// available, which can be fewer than asked for if the graph is small.
+int64_t query_init(Source* src,
+                   QueryMix mix,
+                   QueryDraw draw,
+                   int64_t n,
+                   unsigned seed);
+
+// The queries, as an edge list: d_srcs are the majors, d_dsts the minors.
+EdgeList queries(Source* src);
+EdgeList host_queries(Source* src);
+
+// One byte per query, 1 where the edge is present in the base graph and 0
+// where it is absent from both the base and the batch. Device memory owned by
+// the Source.
+uint8_t const* query_expected(Source* src);
+uint8_t const* host_query_expected(Source* src);
+
 // "rmat s22 ef16" or the file's stem, for the report line.
 char const* label(Source* src);
 

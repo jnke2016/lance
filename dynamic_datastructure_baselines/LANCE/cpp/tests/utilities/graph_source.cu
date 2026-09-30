@@ -20,6 +20,10 @@
 
 #include <cuda/std/tuple>
 #include <thrust/binary_search.h>
+#include <thrust/fill.h>
+#include <thrust/for_each.h>
+#include <thrust/gather.h>
+#include <thrust/transform.h>
 #include <thrust/copy.h>
 #include <thrust/distance.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -29,6 +33,8 @@
 #include <thrust/sort.h>
 #include <thrust/unique.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -128,6 +134,14 @@ struct Source {
   size_t scale{0};
   size_t edge_factor{0};
   bool from_rmat{false};
+
+  // lookup: a fixed query set and its known answer. See graph_source.h.
+  std::unique_ptr<rmm::device_uvector<vertex_t>> q_srcs{};
+  std::unique_ptr<rmm::device_uvector<vertex_t>> q_dsts{};
+  std::unique_ptr<rmm::device_uvector<uint8_t>> q_want{};
+  std::vector<vertex_t> h_q_srcs{};
+  std::vector<vertex_t> h_q_dsts{};
+  std::vector<uint8_t> h_q_want{};
 };
 
 namespace {
@@ -477,5 +491,285 @@ EdgeList host_insert_batch(Source* src, double fraction)
 }
 
 char const* label(Source* src) { return src->label.c_str(); }
+
+// ------------------------------------------------------------------ lookup
+namespace {
+
+__host__ __device__ inline uint64_t pack64(vertex_t s, vertex_t d)
+{
+  return (static_cast<uint64_t>(static_cast<uint32_t>(s)) << 32) |
+         static_cast<uint64_t>(static_cast<uint32_t>(d));
+}
+
+struct pack_pair_t {
+  __device__ uint64_t operator()(cuda::std::tuple<vertex_t, vertex_t> t) const
+  {
+    return pack64(cuda::std::get<0>(t), cuda::std::get<1>(t));
+  }
+};
+
+// Uniform over [0, n) from a uniform float, which is what raft::random hands
+// back. The bias of the truncation is 2^-24 of a bucket and irrelevant here.
+struct to_vertex_t {
+  int64_t nv;
+  __device__ vertex_t operator()(float x) const
+  {
+    auto const i = static_cast<int64_t>(x * static_cast<float>(nv));
+    return static_cast<vertex_t>((i < 0) ? 0 : ((i >= nv) ? (nv - 1) : i));
+  }
+};
+
+struct to_index_t {
+  int64_t n;
+  __device__ int64_t operator()(float u) const
+  {
+    auto const i = static_cast<int64_t>(u * static_cast<float>(n));
+    return (i < 0) ? 0 : ((i >= n) ? (n - 1) : i);
+  }
+};
+
+}  // namespace
+
+int64_t query_init(Source* src, QueryMix mix, QueryDraw draw, int64_t n_want, unsigned seed)
+{
+  auto& handle = *src->handle;
+  auto const stream = handle.get_stream();
+  auto const policy = handle.get_thrust_policy();
+
+  if (n_want <= 0) { return 0; }
+
+  // EVERY EDGE THE STRUCTURE WILL EVER HOLD, sorted, so a miss can be
+  // verified absent from the base and from the whole batch at once. The batch
+  // is the only thing inserted and nothing is deleted, so a pair absent from
+  // this union is absent at every window of every percentage.
+  auto const n_base  = static_cast<int64_t>(src->srcs->size());
+  auto const n_batch = src->b_srcs ? static_cast<int64_t>(src->b_srcs->size()) : int64_t{0};
+  rmm::device_uvector<uint64_t> ever(static_cast<size_t>(n_base + n_batch), stream);
+  thrust::transform(policy,
+                    thrust::make_zip_iterator(src->srcs->begin(), src->dsts->begin()),
+                    thrust::make_zip_iterator(src->srcs->end(), src->dsts->end()),
+                    ever.begin(),
+                    pack_pair_t{});
+  if (n_batch > 0) {
+    thrust::transform(policy,
+                      thrust::make_zip_iterator(src->b_srcs->begin(), src->b_dsts->begin()),
+                      thrust::make_zip_iterator(src->b_srcs->end(), src->b_dsts->end()),
+                      ever.begin() + n_base,
+                      pack_pair_t{});
+  }
+  thrust::sort(policy, ever.begin(), ever.end());
+
+  auto const n_hits   = (mix == QueryMix::misses) ? int64_t{0}
+                        : (mix == QueryMix::hits) ? n_want
+                                                  : (n_want / 2);
+  auto const n_misses = n_want - n_hits;
+
+  rmm::device_uvector<vertex_t> qs(static_cast<size_t>(n_want), stream);
+  rmm::device_uvector<vertex_t> qd(static_cast<size_t>(n_want), stream);
+  rmm::device_uvector<uint8_t> want(static_cast<size_t>(n_want), stream);
+
+  // TWO INDEPENDENT STREAMS, sized and named rather than offset into one. The
+  // vertex-uniform hit draw needs a second uniform per query, to pick an edge
+  // within the chosen vertex, and slicing one buffer at an offset that
+  // happened to be in bounds was a trap waiting for the next change.
+  raft::random::RngState rng{seed};
+  rmm::device_uvector<float> u_pick(static_cast<size_t>(n_want), stream);
+  rmm::device_uvector<float> u_edge(static_cast<size_t>(n_want), stream);
+  raft::random::uniform(handle, rng, u_pick.data(), u_pick.size(), 0.0f, 1.0f);
+  raft::random::uniform(handle, rng, u_edge.data(), u_edge.size(), 0.0f, 1.0f);
+
+  // HITS come from the base graph, never from the batch, so that a hit is a
+  // hit at window 0 as well as at window 9. Drawing them from the batch would
+  // make the expected answer depend on which window had landed, which is a
+  // different experiment and not a comparable one.
+  if (n_hits > 0) {
+    rmm::device_uvector<int64_t> pick(static_cast<size_t>(n_hits), stream);
+    if (draw == QueryDraw::edge_uniform) {
+      // An edge drawn uniformly weights its source by degree: hubs dominate.
+      thrust::transform(
+        policy, u_pick.begin(), u_pick.begin() + n_hits, pick.begin(), to_index_t{n_base});
+      thrust::gather(policy, pick.begin(), pick.end(), src->srcs->begin(), qs.begin());
+      thrust::gather(policy, pick.begin(), pick.end(), src->dsts->begin(), qd.begin());
+    } else {
+      // A vertex drawn uniformly, then one of its own edges: the long tail
+      // dominates instead. A vertex of degree 0 has no incident edge to ask
+      // about, so it falls back to a uniform edge, which keeps the query set
+      // full at the cost of a few degree-weighted entries.
+      auto const nv = static_cast<int64_t>(src->num_vertices);
+      thrust::transform(
+        policy, u_pick.begin(), u_pick.begin() + n_hits, pick.begin(), to_index_t{nv});
+      auto const* off  = src->d_offsets->data();
+      auto const* e_s  = src->srcs->data();
+      auto const* e_d  = src->dsts->data();
+      auto const* r    = u_edge.data();
+      thrust::for_each(
+        policy,
+        thrust::make_counting_iterator(int64_t{0}),
+        thrust::make_counting_iterator(n_hits),
+        [pick = pick.data(), off, e_s, e_d, r, n_base, out_s = qs.data(), out_d = qd.data()]
+        __device__(int64_t i) {
+          auto const v   = pick[i];
+          auto const lo  = static_cast<int64_t>(off[v]);
+          auto const hi  = static_cast<int64_t>(off[v + 1]);
+          auto const deg = hi - lo;
+          auto const at  = (deg > 0)
+                             ? (lo + static_cast<int64_t>(r[i] * static_cast<float>(deg)) % deg)
+                             : (static_cast<int64_t>(r[i] * static_cast<float>(n_base)) % n_base);
+          out_s[i] = e_s[at];
+          out_d[i] = e_d[at];
+        });
+    }
+    thrust::fill(policy, want.begin(), want.begin() + n_hits, uint8_t{1});
+  }
+
+  // MISSES are drawn and then screened against `ever`. The major follows the
+  // same draw as the hits, so the two halves of a mixed set ask about the same
+  // class of vertex; only the minor is free.
+  int64_t have = 0;
+  if (n_misses > 0) {
+    auto const nv = static_cast<int64_t>(src->num_vertices);
+    // Oversample, screen, and keep every survivor up to the room left. R-MAT
+    // at edge factor 16 fills a vanishing fraction of the pair space, so a
+    // random pair collides with an existing edge rarely and one round
+    // suffices; the loop exists for a dense graph, not for this one.
+    unsigned round = 0;
+    while (have < n_misses && round < 8) {
+      auto const room  = n_misses - have;
+      auto const trial = std::min<int64_t>(room * 2 + 1024, int64_t{1} << 26);
+
+      rmm::device_uvector<float> ua(static_cast<size_t>(trial), stream);
+      rmm::device_uvector<float> ub(static_cast<size_t>(trial), stream);
+      raft::random::RngState r2{seed + 7919u * (round + 1u)};
+      raft::random::uniform(handle, r2, ua.data(), ua.size(), 0.0f, 1.0f);
+      raft::random::uniform(handle, r2, ub.data(), ub.size(), 0.0f, 1.0f);
+
+      rmm::device_uvector<vertex_t> t_s(static_cast<size_t>(trial), stream);
+      rmm::device_uvector<vertex_t> t_d(static_cast<size_t>(trial), stream);
+      if (draw == QueryDraw::edge_uniform) {
+        rmm::device_uvector<int64_t> pick(static_cast<size_t>(trial), stream);
+        thrust::transform(policy, ua.begin(), ua.end(), pick.begin(), to_index_t{n_base});
+        thrust::gather(policy, pick.begin(), pick.end(), src->srcs->begin(), t_s.begin());
+      } else {
+        thrust::transform(policy, ua.begin(), ua.end(), t_s.begin(), to_vertex_t{nv});
+      }
+      thrust::transform(policy, ub.begin(), ub.end(), t_d.begin(), to_vertex_t{nv});
+
+      rmm::device_uvector<uint64_t> key(static_cast<size_t>(trial), stream);
+      thrust::transform(policy,
+                        thrust::make_zip_iterator(t_s.begin(), t_d.begin()),
+                        thrust::make_zip_iterator(t_s.end(), t_d.end()),
+                        key.begin(),
+                        pack_pair_t{});
+      rmm::device_uvector<uint8_t> present(static_cast<size_t>(trial), stream);
+      thrust::binary_search(
+        policy, ever.begin(), ever.end(), key.begin(), key.end(), present.begin());
+
+      // A self loop is absent by construction, since canonicalize drops them,
+      // but a structure may reject one rather than report it absent, so they
+      // are screened out too. Compacted in place: copy_if over the zip with a
+      // counting stencil, so the predicate reads the screen by index.
+      rmm::device_uvector<vertex_t> k_s(static_cast<size_t>(trial), stream);
+      rmm::device_uvector<vertex_t> k_d(static_cast<size_t>(trial), stream);
+      auto const out_begin = thrust::make_zip_iterator(k_s.begin(), k_d.begin());
+      auto const out_end   = thrust::copy_if(
+        policy,
+        thrust::make_zip_iterator(t_s.begin(), t_d.begin()),
+        thrust::make_zip_iterator(t_s.end(), t_d.end()),
+        thrust::make_counting_iterator(int64_t{0}),
+        out_begin,
+        [scr = present.data(), a = t_s.data(), b = t_d.data()] __device__(int64_t i) {
+          return scr[i] == uint8_t{0} && a[i] != b[i];
+        });
+      auto const survived = static_cast<int64_t>(thrust::distance(out_begin, out_end));
+      auto const take     = std::min<int64_t>(survived, room);
+
+      thrust::copy(policy, k_s.begin(), k_s.begin() + take, qs.begin() + n_hits + have);
+      thrust::copy(policy, k_d.begin(), k_d.begin() + take, qd.begin() + n_hits + have);
+      have += take;
+      ++round;
+    }
+    thrust::fill(policy, want.begin() + n_hits, want.begin() + n_hits + have, uint8_t{0});
+  }
+
+  // ONE SOURCE OF TRUTH FOR THE COUNT. If the miss draw came up short the set
+  // is shorter than asked for, and the three buffers are trimmed to match
+  // before they are stored, so queries() and the returned count can never
+  // disagree. Previously the count was trimmed and the buffers were not.
+  auto const n_have = n_hits + have;
+  if (n_have == 0) { return 0; }
+  qs.resize(static_cast<size_t>(n_have), stream);
+  qd.resize(static_cast<size_t>(n_have), stream);
+  want.resize(static_cast<size_t>(n_have), stream);
+
+  // INTERLEAVED, not concatenated. A mixed set laid out as all hits then all
+  // misses gives every warp a uniform answer and hides the divergence a real
+  // mixed workload causes, so the halves are shuffled together.
+  if (mix == QueryMix::mixed && n_have > 1) {
+    rmm::device_uvector<float> ord(static_cast<size_t>(n_have), stream);
+    raft::random::RngState r3{seed + 104729u};
+    raft::random::uniform(handle, r3, ord.data(), ord.size(), 0.0f, 1.0f);
+    thrust::sort_by_key(policy,
+                        ord.begin(),
+                        ord.end(),
+                        thrust::make_zip_iterator(qs.begin(), qd.begin(), want.begin()));
+  }
+
+  handle.sync_stream();
+  src->q_srcs = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(qs));
+  src->q_dsts = std::make_unique<rmm::device_uvector<vertex_t>>(std::move(qd));
+  src->q_want = std::make_unique<rmm::device_uvector<uint8_t>>(std::move(want));
+  src->h_q_srcs.clear();
+  src->h_q_dsts.clear();
+  src->h_q_want.clear();
+  return n_have;
+}
+
+EdgeList queries(Source* src)
+{
+  EdgeList out;
+  if (!src->q_srcs) { return out; }
+  out.d_srcs      = src->q_srcs->data();
+  out.d_dsts      = src->q_dsts->data();
+  out.num_edges   = static_cast<int64_t>(src->q_srcs->size());
+  out.num_vertices = src->num_vertices;
+  return out;
+}
+
+EdgeList host_queries(Source* src)
+{
+  auto out = queries(src);
+  if (!src->q_srcs) { return out; }
+  if (src->h_q_srcs.empty()) {
+    auto& handle = *src->handle;
+    src->h_q_srcs.resize(src->q_srcs->size());
+    src->h_q_dsts.resize(src->q_dsts->size());
+    raft::update_host(
+      src->h_q_srcs.data(), src->q_srcs->data(), src->q_srcs->size(), handle.get_stream());
+    raft::update_host(
+      src->h_q_dsts.data(), src->q_dsts->data(), src->q_dsts->size(), handle.get_stream());
+    handle.sync_stream();
+  }
+  out.h_srcs = src->h_q_srcs.data();
+  out.h_dsts = src->h_q_dsts.data();
+  return out;
+}
+
+uint8_t const* query_expected(Source* src)
+{
+  return src->q_want ? src->q_want->data() : nullptr;
+}
+
+uint8_t const* host_query_expected(Source* src)
+{
+  if (!src->q_want) { return nullptr; }
+  if (src->h_q_want.empty()) {
+    auto& handle = *src->handle;
+    src->h_q_want.resize(src->q_want->size());
+    raft::update_host(
+      src->h_q_want.data(), src->q_want->data(), src->q_want->size(), handle.get_stream());
+    handle.sync_stream();
+  }
+  return src->h_q_want.data();
+}
 
 }  // namespace graph_src
