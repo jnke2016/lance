@@ -34,6 +34,8 @@ int main(int argc, char** argv)
   auto const args = bench::parse(argc, argv);
   auto* source    = graph_src::create_rmat(
     args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const base = graph_src::edges(source);
 
   raft::handle_t handle{};

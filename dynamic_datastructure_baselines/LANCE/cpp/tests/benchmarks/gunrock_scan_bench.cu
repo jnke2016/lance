@@ -16,6 +16,7 @@
 
 #include "benchmarks/bench_args.h"
 #include "benchmarks/scan_report.h"
+#include "benchmarks/scan_sample.h"
 #include "benchmarks/scan_stages.h"
 #include "benchmarks/scan_verify.h"
 #include "utilities/graph_source.h"
@@ -86,10 +87,15 @@ __global__ void pack_kernel(int32_t const* srcs,
 // is never called under divergence.
 using EdgeItT = gunrock::graph::ParallelIterator<VertexT, SizeT, ValueT, DynT::FLAG>;
 
+//
+// @p list, when it is not null, names the vertices to visit and @p nodes is
+// how many of them there are, which is the query half of a mixed batch. Null
+// keeps the whole-graph walk, where the warp index IS the vertex.
 __global__ void walk_kernel(DynT graph,
                             SizeT nodes,
                             unsigned long long* n_out,
-                            unsigned long long* sum_out)
+                            unsigned long long* sum_out,
+                            int32_t const* list = nullptr)
 {
   auto constexpr kInvalid = gunrock::util::PreDefinedValues<VertexT>::InvalidValue;
   auto const lane         = threadIdx.x & 0x1F;
@@ -98,7 +104,9 @@ __global__ void walk_kernel(DynT graph,
 
   unsigned long long n = 0, s = 0;
   for (; warp < nodes; warp += warps) {
-    EdgeItT it(static_cast<VertexT>(warp), &graph);
+    auto const v = (list == nullptr) ? static_cast<VertexT>(warp)
+                                     : static_cast<VertexT>(list[warp]);
+    EdgeItT it(v, &graph);
     auto const cap = it.size();
     for (SizeT i = 0; i < cap; i += 32) {
       auto const off = i + lane;
@@ -134,6 +142,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const csr   = graph_src::host_csr(source);
   auto const base  = graph_src::edges(source);
   auto const* name = graph_src::label(source);
@@ -172,7 +182,7 @@ int main(int argc, char** argv)
                 static_cast<double>(load_factor));
 
   auto const pcts   = scanning::parse_pcts(args.pcts);
-  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
 
   // THE INSERT LOOP IS THE INSERTION BENCHMARK'S, VERBATIM, including the
   // per-window cudaMalloc and cudaFree of the pair and value arrays. An
@@ -184,6 +194,17 @@ int main(int argc, char** argv)
   int64_t total_window = 0;
   for (auto const& sl : slices) { total_window += sl.count; }
   auto const max_live = base.num_edges + total_window;
+
+  // THE QUERY HALF OF THE BATCH, off unless --scan_ratio asks for it; see
+  // scan_sample.h.
+  scanning::reject_verify_with_sampling(args.verify, args.scan_ratio);
+  scanning::Sampler sampler(args.scan_ratio, static_cast<uint64_t>(args.scan_seed),
+                            csr.num_vertices);
+  scanning::DegreeTable degs;
+  if (sampler.on()) {
+    degs.init(csr.num_vertices);
+    degs.add(base.d_srcs, base.num_edges);
+  }
 
   // Every edge handed to the structure, so the scan can be checked against the
   // input and not only against a count. Only under --verify.
@@ -258,16 +279,25 @@ int main(int argc, char** argv)
 
     // WALK. Gunrock's own traversal, counted and not stored. One untimed pass
     // first, for the same reason LANCE has one: whichever timed pass runs
-    // first pays for pulling the structure into L2.
+    // first pays for pulling the structure into L2. In a mixed batch the walk
+    // covers the drawn sample instead of every vertex.
+    int64_t k            = 0;
+    int32_t const* d_smp = nullptr;
+    if (sampler.on()) {
+      degs.add(win.d_srcs, n_win);
+      d_smp = sampler.draw(scanning::scan_ops(n_win, args.scan_ratio), sl.w, &k);
+    }
+    auto const walk_n = sampler.on() ? static_cast<SizeT>(k) : nodes;
+
     mark(sl.w, "walk warmup");
     cudaMemset(d_n, 0, sizeof(unsigned long long) * 2);
-    walk_kernel<<<grid, 256>>>(dyn, nodes, d_n, d_n + 1);
+    walk_kernel<<<grid, 256>>>(dyn, walk_n, d_n, d_n + 1, d_smp);
     cudaDeviceSynchronize();
 
     mark(sl.w, "walk timed");
     cudaMemset(d_n, 0, sizeof(unsigned long long) * 2);
     auto const k0 = std::chrono::steady_clock::now();
-    walk_kernel<<<grid, 256>>>(dyn, nodes, d_n, d_n + 1);
+    walk_kernel<<<grid, 256>>>(dyn, walk_n, d_n, d_n + 1, d_smp);
     cudaDeviceSynchronize();
     auto const k1 = std::chrono::steady_clock::now();
 
@@ -279,12 +309,20 @@ int main(int argc, char** argv)
     cudaMemcpy(h_n, d_n, sizeof(h_n), cudaMemcpyDeviceToHost);
 
     // MATERIALISE. ToCsr, which is what a caller pays to get the neighbours
-    // and their values out into CSR arrays.
-    mark(sl.w, "ToCsr");
-    auto const s0 = std::chrono::steady_clock::now();
-    dyn.dynamicGraph.ToCsr(d_off, d_ind, d_val, nodes, static_cast<SizeT>(live), nullptr);
-    cudaDeviceSynchronize();
-    auto const s1 = std::chrono::steady_clock::now();
+    // and their values out into CSR arrays. SKIPPED IN A MIXED BATCH, and not
+    // because it is slow: ToCsr converts the WHOLE structure and takes no
+    // vertex list, so it cannot answer for a sample, and timing a whole-graph
+    // materialisation beside a sampled walk would make scan_ms the one column
+    // that is not comparable. See scan_report.h.
+    double scan_ms = -1.0;
+    if (!sampler.on()) {
+      mark(sl.w, "ToCsr");
+      auto const s0 = std::chrono::steady_clock::now();
+      dyn.dynamicGraph.ToCsr(d_off, d_ind, d_val, nodes, static_cast<SizeT>(live), nullptr);
+      cudaDeviceSynchronize();
+      auto const s1 = std::chrono::steady_clock::now();
+      scan_ms       = std::chrono::duration<double, std::milli>(s1 - s0).count();
+    }
 
     // Untimed. ToCsr filled d_ind at the offsets it wrote into d_off, so the
     // owning vertex of each key comes from a binary search over those offsets.
@@ -302,10 +340,12 @@ int main(int argc, char** argv)
       csr.num_vertices, base.num_edges, n_win, cum,
       std::chrono::duration<double, std::milli>(w1 - w0).count(),
       std::chrono::duration<double, std::milli>(i1 - i0).count(),
-      std::chrono::duration<double, std::milli>(s1 - s0).count(),
-      static_cast<int64_t>(h_n[0]), base.num_edges + cum,
+      scan_ms,
+      static_cast<int64_t>(h_n[0]),
+      sampler.on() ? degs.sum_over(d_smp, k) : base.num_edges + cum,
       scanning::device_used_bytes() - before_build, verified, note,
-      std::chrono::duration<double, std::milli>(k1 - k0).count()});
+      std::chrono::duration<double, std::milli>(k1 - k0).count(),
+      args.scan_ratio, sampler.on() ? k : int64_t{-1}});
 
     cudaFree(w_p); cudaFree(w_v);
   }

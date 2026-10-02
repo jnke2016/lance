@@ -19,6 +19,7 @@
 
 #include "benchmarks/bench_args.h"
 #include "benchmarks/scan_report.h"
+#include "benchmarks/scan_sample.h"
 #include "benchmarks/scan_stages.h"
 #include "utilities/graph_source.h"
 
@@ -191,6 +192,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const csr   = graph_src::host_csr(source);
   auto const* name = graph_src::label(source);
 
@@ -225,7 +228,20 @@ int main(int argc, char** argv)
   }
 
   auto const pcts   = scanning::parse_pcts(args.pcts);
-  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
+
+  // THE QUERY HALF OF THE BATCH, off unless --scan_ratio asks for it; see
+  // scan_sample.h. Hornet needs no new sink for it: forAllEdges already has
+  // an overload taking a vertex array, which is how its algorithms traverse a
+  // frontier rather than the whole graph.
+  scanning::reject_verify_with_sampling(args.verify, args.scan_ratio);
+  scanning::Sampler sampler(args.scan_ratio, static_cast<uint64_t>(args.scan_seed),
+                            csr.num_vertices);
+  scanning::DegreeTable degs;
+  if (sampler.on()) {
+    degs.init(csr.num_vertices);
+    degs.seed_from_host_offsets(csr.offsets);
+  }
 
   int64_t cum = 0;
   for (auto const& sl : slices) {
@@ -264,9 +280,23 @@ int main(int argc, char** argv)
     cudaDeviceSynchronize();
     auto const i1 = std::chrono::steady_clock::now();
 
+    // In a mixed batch the traversal covers the drawn sample instead of every
+    // vertex, through forAllEdges' vertex-array overload.
+    int64_t k            = 0;
+    int32_t const* d_smp = nullptr;
+    if (sampler.on()) {
+      degs.add(d_ws, n_win);
+      d_smp = sampler.draw(scanning::scan_ops(n_win, args.scan_ratio), sl.w, &k);
+    }
+
     // Untimed: measure the grid, then give it exactly one slot per thread.
     thrust::device_vector<uint32_t> hi(1, 0);
-    forAllEdges(hornet, GridProbe{thrust::raw_pointer_cast(hi.data())}, lb);
+    if (sampler.on()) {
+      forAllEdges(hornet, d_smp, static_cast<int>(k),
+                  GridProbe{thrust::raw_pointer_cast(hi.data())}, lb);
+    } else {
+      forAllEdges(hornet, GridProbe{thrust::raw_pointer_cast(hi.data())}, lb);
+    }
     cudaDeviceSynchronize();
     auto const max_tid   = static_cast<size_t>(hi[0]);
     size_t const n_slots = max_tid + 1;
@@ -275,10 +305,17 @@ int main(int argc, char** argv)
     thrust::device_vector<uint32_t> cnt(n_slots, 0);
 
     auto const s0 = std::chrono::steady_clock::now();
-    forAllEdges(hornet,
-                WalkSink{thrust::raw_pointer_cast(sum.data()),
-                         thrust::raw_pointer_cast(cnt.data())},
-                lb);
+    if (sampler.on()) {
+      forAllEdges(hornet, d_smp, static_cast<int>(k),
+                  WalkSink{thrust::raw_pointer_cast(sum.data()),
+                           thrust::raw_pointer_cast(cnt.data())},
+                  lb);
+    } else {
+      forAllEdges(hornet,
+                  WalkSink{thrust::raw_pointer_cast(sum.data()),
+                           thrust::raw_pointer_cast(cnt.data())},
+                  lb);
+    }
     cudaDeviceSynchronize();
     auto const s1 = std::chrono::steady_clock::now();
 
@@ -317,14 +354,22 @@ int main(int argc, char** argv)
       std::snprintf(note, sizeof(note), "dynamic max_tid=%zu slots=%zu", max_tid, n_slots);
     }
 
+    // THE SINK IS THE WALK EITHER WAY, so a mixed batch reports it in walk_ms
+    // and leaves scan_ms absent, which is the column every baseline uses for
+    // this mode. A whole-graph row keeps reporting it as scan_ms, which is
+    // where every Hornet number already on record sits.
+    auto const sink_ms = std::chrono::duration<double, std::milli>(s1 - s0).count();
     scanning::emit(scanning::Scan{
       "Hornet", name, sl.pct, sl.w, sl.n_windows,
       csr.num_vertices, csr.num_edges, n_win, cum,
       std::chrono::duration<double, std::milli>(w1 - w0).count(),
       std::chrono::duration<double, std::milli>(i1 - i0).count(),
-      std::chrono::duration<double, std::milli>(s1 - s0).count(),
-      scanned, csr.num_edges + cum,
-      scanning::device_used_bytes() - before_build, verified, note});
+      sampler.on() ? -1.0 : sink_ms,
+      scanned,
+      sampler.on() ? degs.sum_over(d_smp, k) : csr.num_edges + cum,
+      scanning::device_used_bytes() - before_build, verified, note,
+      sampler.on() ? sink_ms : -1.0,
+      args.scan_ratio, sampler.on() ? k : int64_t{-1}});
 
     cudaFree(d_ws);
     cudaFree(d_wd);

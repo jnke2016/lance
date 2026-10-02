@@ -88,6 +88,15 @@ struct Scan {
   // initialiser, so a field inserted anywhere above would silently shift their
   // arguments by one. Appending leaves them compiling and defaulted to -1.
   double walk_ms{-1.0};  // the traversal with the keys counted, not stored
+
+  // THE MIXED BATCH, and both are appended for the same reason walk_ms was.
+  // `scan_ratio` is the update share of the batch in percent, 0 when the scan
+  // was of the whole graph, and `scan_V` is how many vertices the scan
+  // actually asked for. scan_V is printed rather than left to be recomputed
+  // from the ratio because the draw is without replacement and is clamped at
+  // the vertex count, so a row that asked for more than the graph has says so.
+  double scan_ratio{0.0};
+  int64_t scan_V{-1};
 };
 
 inline void emit(Scan const& r)
@@ -95,8 +104,15 @@ inline void emit(Scan const& r)
   auto const mib = [](int64_t b) {
     return b < 0 ? -1.0 : static_cast<double>(b) / (1024.0 * 1024.0);
   };
+  // A MIXED BATCH RUNS THE WALK AND NOTHING ELSE, so its rows carry no
+  // scan_ms and total_ms falls back to the walk. Three of the baselines
+  // materialise through a whole-graph call they cannot be asked to restrict
+  // to a sample, so a materialising pass would be the one column that was not
+  // comparable; the walk is the measurement in that mode and this keeps
+  // total_ms and the throughput meaning the same thing they always did.
+  auto const sink_ms = (r.scan_ms >= 0.0) ? r.scan_ms : r.walk_ms;
   auto const total_ms =
-    (r.index_ms < 0.0 || r.scan_ms < 0.0) ? -1.0 : r.index_ms + r.scan_ms;
+    (r.index_ms < 0.0 || sink_ms < 0.0) ? -1.0 : r.index_ms + sink_ms;
   auto const ok =
     (r.scanned_edges >= 0 && r.scanned_edges == r.expect_edges) ? 1 : 0;
 
@@ -105,7 +121,7 @@ inline void emit(Scan const& r)
     "V=%lld base_E=%lld window_E=%lld cum_E=%lld "
     "insert_ms=%.3f index_ms=%.3f walk_ms=%.3f scan_ms=%.3f total_ms=%.3f "
     "scanned_E=%lld expect_E=%lld ok=%d verified=%d total_MiB=%.3f "
-    "scan_Medges_per_s=%.3f note=\"%s\"\n",
+    "scan_Medges_per_s=%.3f scan_ratio=%.1f scan_V=%lld note=\"%s\"\n",
     r.baseline,
     r.graph,
     r.pct,
@@ -128,6 +144,8 @@ inline void emit(Scan const& r)
     (total_ms <= 0.0 || r.scanned_edges < 0)
       ? -1.0
       : static_cast<double>(r.scanned_edges) / (total_ms * 1000.0),
+    r.scan_ratio,
+    static_cast<long long>(r.scan_V),
     r.note);
   std::fflush(stdout);
 }

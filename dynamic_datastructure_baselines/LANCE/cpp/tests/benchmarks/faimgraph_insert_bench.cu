@@ -109,9 +109,12 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const csr   = graph_src::device_csr(source);
   auto const batch = graph_src::insert_batch(source, args.pct / 100.0);
   auto const* name = graph_src::label(source);
+  insertion::emit_batch("faimGraph", name, args.pct, graph_src::batch_stats(source));
 
   auto const V = static_cast<vertex_t>(csr.num_vertices);
   auto const E = static_cast<vertex_t>(csr.num_edges);
@@ -180,7 +183,8 @@ int main(int argc, char** argv)
   // STREAM line is kept separate from INSERT.
   if (args.stream_windows > 0) {
     auto const nw = graph_src::stream_init(
-      source, args.pct / 100.0, args.stream_windows, args.stream_hot);
+      source, args.pct / 100.0, args.stream_windows, args.stream_hot,
+      graph_src::parse_stream_order(args.stream_order));
     int64_t cum = 0;
     for (int w = 0; w < nw; ++w) {
       auto const win = graph_src::stream_window(source, w);
@@ -201,10 +205,12 @@ int main(int argc, char** argv)
       cum += win.num_edges;
       insertion::emit(insertion::Window{
         "faimGraph", name, args.pct, w, nw, args.stream_hot,
+        args.stream_order,
         V, E, win.num_edges, cum, -1,
         std::chrono::duration<double, std::milli>(w1 - w0).count(),
         after_build - before_build,
-        insertion::device_used_bytes() - before_build, "dynamic"});
+        insertion::device_used_bytes() - before_build, "dynamic"},
+        graph_src::window_stats(source, w));
       cudaFree(w_d);
     }
     graph_src::destroy(source);

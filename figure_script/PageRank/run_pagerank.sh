@@ -9,22 +9,38 @@
 # scan README, and the only intended difference is what each cell runs.
 #
 #   ./run_pagerank.sh                     # scales 24 and 25, the default ladder
+#   ./run_pagerank.sh --figure 6          # the figure this directory produces
 #   ./run_pagerank.sh --scales 24
 #   ./run_pagerank.sh --pcts "0.1 1 10"
 #   ./run_pagerank.sh --windows 5
 #   ./run_pagerank.sh --only MOLT
 #   ./run_pagerank.sh --verify            # also check the ranks against a reference
+#   ./run_pagerank.sh --arrivals "I1 I2"  # the two named arrival models
+#   ./run_pagerank.sh --order bursty      # correlated arrival order
 #   ./run_pagerank.sh --graphs ../../../real-world-datasets
 #   ./run_pagerank.sh --graphs DIR --scales ""   # datasets only
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOGS="${HERE}/logs"
-ROOT=/raid/jnke/time-series/dynamic_graphs/IPDPS/dynamic_datastructure_baselines/LANCE/cpp
+# NOTE 2026-10-01: the repository root is derived and the container is read
+# from the environment, matching ../lookup/lookup_after_insertion. An absolute
+# path and a container name are machine-specific and do not belong in a
+# committed file. ORIGINAL:
+#   ROOT=<absolute path to>/dynamic_datastructure_baselines/LANCE/cpp
+#   CONTAINER=<the container name>
+#   CONDA_ENV=ppopp-dynamic-graph
+# Two levels up from figure_script/<dir> is the repository root.
+ROOT="$(cd "${HERE}/../.." && pwd)/dynamic_datastructure_baselines/LANCE/cpp"
 BUILD="${ROOT}/build"
 SRC="${ROOT}/tests/benchmarks"
-CONTAINER=lucid_burnell
-CONDA_ENV=ppopp-dynamic-graph
+CONTAINER="${LANCE_CONTAINER:-}"
+if [ -z "${CONTAINER}" ]; then
+  echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
+  echo "  export LANCE_CONTAINER=my-container" >&2
+  exit 2
+fi
+CONDA_ENV="${LANCE_CONDA_ENV:-ppopp-dynamic-graph}"
 
 SCALES="24 25"
 PCTS="0.1 1 10 40 80"
@@ -33,6 +49,29 @@ EDGE_FACTOR=16
 ONLY=""
 VERIFY=""
 CAP=3600
+
+# HOW THE BATCH ARRIVES. NOTE 2026-10-01: added. Every bench here has always
+# parsed these four, and this script never passed any of them, so every row in
+# results/ carries the four defaults below. Passing them explicitly leaves that
+# unchanged and makes the axis reachable, which is what Figure 6 needs.
+# ORIGINAL: none of the four variables nor the flags existed.
+#   --hot X    window SIZES. 0 gives near-equal windows, higher concentrates
+#              mass into some windows and starves the rest.
+#   --order O  WHICH edges share a window. uniform gives every edge its own
+#              random timestamp; bursty wakes a VERTEX and lets it bring its
+#              whole neighbourhood at once.
+#   --shape S  monotone sizes, or hot and quiet alternating.
+#   --gamma G  how hard the batch itself leans on hubs.
+STREAM_HOT=0
+STREAM_ORDER=uniform
+STREAM_SHAPE=monotone
+BATCH_GAMMA=1
+
+# Set by --figure, which is a named preset rather than a knob: it labels the
+# run with the paper figure it produces and fills in the grid that figure
+# needs. Empty means no figure, and the defaults above stand.
+FIGURE=""
+ARRIVALS=""
 
 # Real-world graphs, off unless --graphs points at a directory. The base is the
 # whole file and the batch is generated from its degree distribution, which
@@ -96,6 +135,88 @@ warm_gpu() {
       --pcts 0.1 --windows 2 ${PR_FLAGS}" > /dev/null 2>&1
 }
 
+# THE TWO ARRIVAL MODELS THE WHOLE PAPER USES, named so that a figure asks for
+# a model instead of restating four flags. The same two definitions appear in
+# run_insertion.sh, run_update.sh, run_scan.sh and run_lookup.sh; a row is only
+# comparable across the studies because all of them write the identical values.
+apply_arrival() {
+  case "$1" in
+    I1) STREAM_ORDER=uniform; STREAM_SHAPE=monotone;    STREAM_HOT=0; BATCH_GAMMA=1 ;;
+    I2) STREAM_ORDER=bursty;  STREAM_SHAPE=alternating; STREAM_HOT=3; BATCH_GAMMA=1.5 ;;
+    *)  echo "unknown arrival model: $1" >&2; exit 2 ;;
+  esac
+}
+
+# Figure 6 is PageRank on a structure that has been mutated, which is the
+# survey's analytics experiment (PVLDB 18(3):599-612, Figure 9) run on the two
+# arrival models rather than on one batch. It is the first figure here that
+# measures a consequence rather than the structure itself: Figures 1 to 5 ask
+# what an insertion, a scan, a lookup and their variance cost, and this one
+# asks whether an algorithm can still run over what is left.
+#
+# THE CONVERSION IS INSIDE THE NUMBER, which is the whole point and is the
+# survey's own rule: "we incorporate the time for transforming data
+# representations into latency as penalties". A baseline that must flatten
+# itself before it can iterate pays for that here, where in the scan study it
+# would not. The split is still reported, so the penalty is visible rather
+# than only folded in; see pagerank_report.h.
+#
+# SIX BASELINES, NOT SEVEN. LPMA's only PageRank is a vendored nvgraph copy
+# over a host CSR with no seam where different storage could be substituted,
+# so there is no LPMA row to have. BASELINES above already says so.
+#
+# THE SAME SCALES AND THE SAME LADDER AS FIGURE 3, deliberately. Figure 3's
+# scan and this PageRank are both enumeration, one pass against fifty, so
+# putting them on identical graphs and identical mutation amounts is what lets
+# the two be read together. 40 and 80 are left off the preset rather than
+# removed from the script: PageRank runs after EVERY window, so a cell is
+# windows times iterations, and the ladder is cumulative on one structure.
+#
+# THE PLOTTED COLUMN IS pr_Medges_per_s AND NOT total_ms. Each baseline keeps
+# the stop constant its own authors chose, PR_FLAGS below pins only the
+# damping and the iteration cap, so the six do not run the same number of
+# iterations and a total compares different amounts of work. The rate divides
+# by live_edges * iters, and it divides into total_ms, so the conversion
+# penalty stays inside the number. See pagerank_report.h.
+#
+# WHAT THIS PROTOCOL CANNOT SEPARATE. The pipeline inserts and never expires,
+# so the graph grows as the ladder is walked and PageRank cost mixes size with
+# history. That is why the window index is NOT an axis: a later window is both
+# more mutated and larger, and the row does not say which moved the time. The
+# axis is the percentage and a cell's point is its last window's row; the rest
+# are the per-window trace. Fixing that needs the sliding window of Figure 4,
+# and no PageRank bench has a deletion path: --lookup_history is read by the
+# lookup benches only.
+apply_figure() {
+  case "$1" in
+    6)
+      SCALES="22 23 24 25 26 27"
+      PCTS="0.1 1 10"
+      WINDOWS=10
+      ARRIVALS="I1 I2"
+      ;;
+    *) echo "unknown figure: $1; this script serves Figure 6 only" >&2; exit 2 ;;
+  esac
+}
+
+# A FIRST PASS, so that a flag written after --figure still overrides the
+# preset rather than being silently discarded, and so that an arrival flag
+# passed alongside a named model can be refused below. A flag that was passed
+# and a flag that was left at its default are indistinguishable after the
+# parse loop, which is why the detection has to happen here.
+for _i in $(seq 1 $#); do
+  case "$(eval echo "\${$_i}")" in
+    --figure)
+      _j=$((_i + 1))
+      FIGURE="$(eval echo "\${$_j}")"
+      apply_figure "${FIGURE}"
+      ;;
+    --order|--shape|--hot|--gamma)
+      _saw_arrival_flag="$(eval echo "\${$_i}")"
+      ;;
+  esac
+done
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --scales)  SCALES="$2"; shift 2 ;;
@@ -105,9 +226,31 @@ while [ $# -gt 0 ]; do
     --verify)  VERIFY="--verify"; shift ;;
     --cap)     CAP="$2"; shift 2 ;;
     --graphs)  GRAPH_DIR="$2"; shift 2 ;;
+    # NOTE 2026-10-01: the seven below are new; the seven above are unchanged.
+    --figure)   FIGURE="$2"; shift 2 ;;
+    --arrivals) ARRIVALS="$2"; shift 2 ;;
+    --hot)      STREAM_HOT="$2"; shift 2 ;;
+    --order)    STREAM_ORDER="$2"; shift 2 ;;
+    --shape)    STREAM_SHAPE="$2"; shift 2 ;;
+    --gamma)    BATCH_GAMMA="$2"; shift 2 ;;
+    --edge_factor) EDGE_FACTOR="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+# THE GUARD KEYS ON ARRIVALS AND NOT ON FIGURE, because ARRIVALS is what makes
+# a named model own the four flags: apply_arrival writes their values at the
+# bottom of this script for every entry in the list, whether the list came
+# from --figure or straight from --arrivals. Keyed on FIGURE it would let
+# `--arrivals I2 --gamma 2` through and then discard the 2. Which graph the
+# model runs on is a different question, so --scales, --edge_factor, --graphs
+# and --pcts stay free.
+if [ -n "${ARRIVALS}" ] && [ -n "${_saw_arrival_flag:-}" ]; then
+  echo "${_saw_arrival_flag} cannot be combined with a named arrival model:" >&2
+  echo "the model is I1 or I2 and not a mix of the two. Drop ${_saw_arrival_flag}," >&2
+  echo "or drop --figure and --arrivals and set all four flags yourself." >&2
+  exit 2
+fi
 
 mkdir -p "${LOGS}"
 STAMP="$(date +%Y%m%d_%H%M%S)"
@@ -195,9 +338,20 @@ run_one() {
     esac
 
     for p in ${PCTS}; do
-      local log="${LOGS}/${b}_${tag}_p${p}_${STAMP}.log"
+      # NOTE 2026-10-01: the log name carries the figure and the arrival
+      # model, because a run under --figure 6 and a run under the defaults
+      # differ in both and used to produce the same filename. ORIGINAL:
+      #   local log="${LOGS}/${b}_${tag}_p${p}_${STAMP}.log"
+      local log="${LOGS}/figure${FIGURE:-x}_${b}_${tag}_p${p}_${ARRIVAL:-${STREAM_ORDER}}_${STAMP}.log"
+      # NOTE 2026-10-01: the four arrival flags, which this script never
+      # passed. ORIGINAL: the benches ran at their own four defaults.
+      local stream="--stream_hot ${STREAM_HOT} --stream_order ${STREAM_ORDER} \
+        --stream_shape ${STREAM_SHAPE} --batch_gamma ${BATCH_GAMMA}"
       {
-        echo "# $(date -Is) baseline=${b} graph=${tag} pct=${p} windows=${WINDOWS} device=${dev}"
+        echo "# $(date -Is) figure=${FIGURE:-none} baseline=${b} graph=${tag}" \
+             "pct=${p} windows=${WINDOWS} arrival=${ARRIVAL:-none}" \
+             "hot=${STREAM_HOT} order=${STREAM_ORDER} shape=${STREAM_SHAPE}" \
+             "gamma=${BATCH_GAMMA} edge_factor=${EDGE_FACTOR} device=${dev}"
         echo "# pr_delta=${PR_DELTA} pr_max_iter=${PR_MAX_ITER} pr_threshold=per-baseline"
       } > "${log}"
       if [ "${b}" = "MOLT" ]; then
@@ -207,7 +361,7 @@ run_one() {
           cd ${BUILD}
           export LD_PRELOAD=${BUILD}/libcugraph.so
           timeout ${CAP} ./MOLT_PAGERANK_BENCH ${graph_args} \
-            --pcts \"${p}\" --windows ${WINDOWS} ${PR_FLAGS} ${LANCE_FLAGS} ${VERIFY}" >> "${log}" 2>&1
+            --pcts \"${p}\" --windows ${WINDOWS} ${stream} ${PR_FLAGS} ${LANCE_FLAGS} ${VERIFY}" >> "${log}" 2>&1
       else
         local bin="${b}_PAGERANK_BENCH"
         [ "${b}" = "GUNROCK" ] && bin="${GUNROCK_BIN}"
@@ -216,17 +370,40 @@ run_one() {
           source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
           cd ${BUILD}
           timeout ${CAP} ./${bin} ${graph_args} \
-            --pcts \"${p}\" --windows ${WINDOWS} ${PR_FLAGS} ${VERIFY}" >> "${log}" 2>&1
+            --pcts \"${p}\" --windows ${WINDOWS} ${stream} ${PR_FLAGS} ${VERIFY}" >> "${log}" 2>&1
       fi
       echo "# exit=$? lines=$(grep -c '^PAGERANK' "${log}")" >> "${log}"
-      echo "${b} ${tag} p${p} done, $(grep -c '^PAGERANK' "${log}") PAGERANK lines"
+      echo "${b} ${tag} p${p} ${ARRIVAL:-none} done, $(grep -c '^PAGERANK' "${log}") PAGERANK lines"
     done
   done
 }
 
-for b in ${HAVE}; do
-  run_one "${b}" &
+# NOTE 2026-10-01: the baselines were launched once; they are now launched
+# once per arrival model, because a figure asks for I1 and I2 and the four
+# arrival flags cannot hold two models at the same time. With no model named
+# the loop runs exactly once with whatever the flags say, which is the old
+# behaviour. ORIGINAL:
+#   for b in ${HAVE}; do
+#     run_one "${b}" &
+#   done
+#   wait
+sweep_one() {
+  for b in ${HAVE}; do
+    run_one "${b}" &
+  done
+  wait
+}
+
+for _arr in ${ARRIVALS:-_}; do
+  if [ "${_arr}" = "_" ]; then
+    ARRIVAL=""
+  else
+    apply_arrival "${_arr}"
+    ARRIVAL="${_arr}"
+  fi
+  # The models run one after the other and not together: each one wants all
+  # six devices, and two models at once would put two baselines on one device.
+  sweep_one
 done
-wait
 
 python3 "${HERE}/collect.py"

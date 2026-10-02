@@ -17,11 +17,58 @@ LPMA.
 
 ---
 
+## Paper figures produced here
+
+One subsection per figure, named by the `--figure` argument that produces it.
+Only Figure 1 is implemented so far.
+
+### Figure 1. Insertion under I1 and I2
+
+**Measures** the device bytes a structure adds and the time it takes to absorb
+a batch of new edges, with the batch arriving in ten time windows and nothing
+ever removed or queried.
+
+**Flags**
+
+```bash
+./run_insertion.sh --figure 1
+```
+
+which expands to scales 22 to 27, batches of 0.1, 1, 10, 20, 40 and 80 percent
+of the base, `--stream_windows 10`, and one sweep per arrival model:
+
+```
+I1   --stream_order uniform --stream_shape monotone    --stream_hot 0 --batch_gamma 1
+I2   --stream_order bursty  --stream_shape alternating --stream_hot 3 --batch_gamma 1.5
+```
+
+LANCE additionally runs behind `--inline_low_degree 1 --partition 1
+--iceberg 1 --sector 1 --rmm_pool`, which the script holds and which is not
+optional.
+
+**Plotted from** `total_B_per_edge` for footprint and `insert_ms` with
+`insert_Medges_per_s` for time, off the `STREAM` rows, ten per cell.
+
+**Relates to** *Towards Sufficient GPU-accelerated Dynamic Graph Management:
+Survey and Experiment* (Lin, Zou, Su, PVLDB 18(3):599-612) in two places. The
+windowed protocol is its **Figure 3(b)**, which divides the timestamp range
+into `g` equal intervals and controls both `g` and the timestamp distribution
+to produce hot and quiet periods. The footprint metric is its **Figure 10**,
+memory inflation against a compact CSR.
+
+**Ours** is I2's arrival order, the batch sized as a percentage of the base,
+and the scale ladder. Nothing in this figure comes from the GPMA paper, since
+there is no deletion in it.
+
+---
+
 ## Reproducing it
 
 ```bash
 cd figure_script/Insertion/insertion_memory_and_runtime
 ./run_insertion.sh                        # full sweep, s22..s27 x 0.1%..80%
+./run_insertion.sh --figure 1             # exactly Figure 1, both arrivals
+./run_insertion.sh --figure 1 --scales 22 # the preset, narrowed
 ./run_insertion.sh --scales "22 25"       # a subset of scales
 ./run_insertion.sh --pcts "1 10"          # a subset of batch sizes
 ./run_insertion.sh --device 0             # which GPU the sweep owns
@@ -40,6 +87,371 @@ are produced by:
 ```bash
 ./run_insertion.sh --scales 25 --stream_windows 10 --stream_hot 0
 ```
+
+## The five batch flags in one sentence each
+
+R-MAT scale 22 as the example. The graph starts with 64,151,890 edges. Vertex
+2097152 is the biggest hub, with out-degree 50877; vertex 2425949 is an
+ordinary vertex, with out-degree 4.
+
+`--pct 10` decides how many new edges exist at all: 10% of 64,151,890, so
+6,415,189 new edges get created.
+
+`--batch_gamma G` decides who receives those new edges: at `G=1` hub 2097152
+gets 3,635 of them, and at `G=2` the same hub gets 34,235 of them out of the
+same 6,415,189 total, so the rest of the graph gets correspondingly fewer.
+
+`--stream_windows 5` decides how many deliveries those edges are split into:
+instead of one call with 6,415,189 edges, the structure gets 5 calls one after
+another.
+
+`--stream_hot X` decides how big each delivery is: at `X=0` the five
+deliveries hold about 1.28M edges each, and at `X=2` they hold 3,760,438 then
+990,767, 699,368, 552,966 and 411,650, so the first is a burst and the rest
+are quiet.
+
+`--stream_order O` decides whether one vertex's edges are spread out or arrive
+together: with `uniform` hub 2097152's 3,635 edges are split roughly 727 per
+delivery, and with `bursty` 1,621 of them land in a single delivery.
+
+Every one of those 6,415,189 edges is absent from the base graph. The
+candidate pool is canonicalized and differenced against the base before any
+selection happens, so the count is new edges and not attempts, and
+`applied_E` on the row equals `batch_E` rather than falling short of it.
+
+The rest of this section is why each flag is defined the way it is.
+
+## The two insertion configurations
+
+Insertion only. Nothing here involves deletion, and neither cell is a
+deletion workload wearing an insertion label.
+
+THESE TWO ARE THE INSERTION PROTOCOL FOR THE WHOLE PAPER, AND THERE IS NO
+THIRD. Every benchmark that inserts anything runs exactly these two command
+lines and nothing else, on R-MAT and on the real-world datasets alike:
+
+```
+I1   --stream_order uniform --stream_hot 0 --batch_gamma 1
+I2   --stream_order bursty --stream_shape alternating --stream_hot 3 --batch_gamma 1.5
+```
+
+That applies to the insertion study here, to the lookup study, to the scan
+study, and to anything added later that grows a structure before measuring
+it, so a lookup number and an insertion number carrying the same label were
+taken over the same stream.
+
+Two cells rather than a grid, because a reader comparing seven systems across
+four studies cannot hold a four-knob sweep in their head, and a figure with
+more than two stream conditions stops being readable. The knobs themselves
+stay available for diagnosis, but no published row uses a setting other than
+the two above.
+
+### I1, steady and spread
+
+```
+--stream_order uniform --stream_hot 0 --batch_gamma 1
+```
+
+Equal windows, arrivals unrelated to each other, batch proportional to
+existing degree. This is the protocol every number currently in `results/`
+was taken with. Measured, R-MAT scale 22, 10% batch of 6,415,189 edges in 6
+windows, against the 1,069,198 an even cut predicts:
+
+```
+window        w0         w1         w2         w3         w4         w5
+edges    1,067,900  1,069,598  1,067,747  1,068,770  1,071,642  1,069,532
+vs pred    -0.12%     +0.04%     -0.14%     -0.04%     +0.23%     +0.03%
+period     quiet       hot       quiet      quiet       hot        hot
+edges/src   2.704      2.712      2.705      2.708      2.711      2.709
+top_src    0.0006     0.0006     0.0006     0.0006     0.0006     0.0005
+
+batch top1_share 0.4697
+```
+
+Every window is within a quarter of a percent of an even cut. The `period`
+column flickers because the label means "above the mean window", and at
+`hot = 0` the windows differ only by sampling noise, so there is no busy
+period to find and the labels are meaningless in this cell by design.
+
+Per vertex, measured at 5 windows:
+
+```
+tier  example    base_deg   added   growth
+high  2097152       50877    3635     7.1%
+med   2425949           4       1    25.0%
+low   4192422           1       0      0.0%
+```
+
+Hub 2097152's 3,635 edges are dealt out flat, its largest window holding 763
+of them, 21.0%, which is 1/5 to the third digit:
+
+```
+hub 2097152, 3,635 added edges, by window
+  uniform :  727   727   727   727   727      flat, peak 21.0%
+```
+
+### I2, oscillating, clustered and concentrated
+
+```
+--stream_order bursty --stream_shape alternating --stream_hot 3 --batch_gamma 1.5
+```
+
+Windows alternate hot and quiet, a vertex's edges arrive together, and the
+batch leans on hubs. The weights are `1+hot` on even windows and `1` on odd,
+so 4 and 1 over six windows is 15 units, predicting 1,710,717 hot and
+427,679 quiet. Measured on the same graph and the same batch:
+
+```
+window        w0         w1         w2         w3         w4         w5
+edges    1,690,718    442,227  1,720,636    439,154  1,740,825    381,629
+vs pred    -1.17%     +3.40%     +0.58%     +2.68%     +1.76%    -10.77%
+period      HOT       quiet       HOT       quiet       HOT       quiet
+edges/src   8.128      5.199      8.713      5.646      9.758      6.910
+top_src    0.0047     0.0151     0.0039     0.0136     0.0078     0.0069
+hot:quiet ratio    3.82              3.92              4.56
+
+batch top1_share 0.7919
+```
+
+The pattern and the labels are exact, the total is exactly 6,415,189, and the
+three ratios average 4.1. THE AMPLITUDE IS NOT EXACTLY 4:1 and the reason is
+worth recording: the inverse-CDF remap assumes `t` has a uniform marginal,
+which holds for `uniform` but only approximately for `bursty` after the
+Beta(1,2) correction and the jitter. The last quiet window, 10.8% below
+prediction, is the worst cell. The hot/quiet ALTERNATION is unaffected, since
+that depends on the ordering of the cut points rather than on their exact
+positions.
+
+Per vertex. The total concentration is measured; the per-tier counts are
+measured only at `gamma = 1`, so that column is blank rather than guessed:
+
+```
+tier  example    base_deg   added @g=1   added @g=1.5
+high  2097152       50877         3635    not measured
+med   2425949           4            1    not measured
+low   4192422           1            0    not measured
+```
+
+Measured at `gamma = 1`, hub 2097152's 3,635 edges split so that its largest
+single window holds 1,621 of them, 44.6%, against 727 under `uniform`.
+Combined with the alternating sizes above, that largest window is a hot one,
+so the hub's own burst and the stream's busy period coincide:
+
+```
+hub 2097152, 3,635 added edges, by window
+  uniform : 727   727   727   727   727       flat, peak 21.0%
+  bursty  : 1621   ...   ...   ...   ...       peak 44.6%, rest spread
+```
+
+### Why the two do not collide
+
+Every statistic separates, and by margins far larger than the run-to-run
+noise in the first table:
+
+| statistic | I1 | I2 |
+| --- | --- | --- |
+| window size spread | within 0.25% of even | 4.56x between the extremes |
+| `period` sequence | flickers on noise | hot, quiet, hot, quiet, hot, quiet |
+| `edges_per_src` | 2.704 to 2.712, flat | 5.199 to 9.758, rising |
+| `top_src_share` | 0.0005 to 0.0006 | 0.0039 to 0.0151 |
+| batch `top1_share` | 0.4697 | 0.7919 |
+
+`edges_per_src` separates by a factor of two to four even when I2's QUIET
+windows are compared against I1's larger ones, so the gap is concentration
+and not window size.
+
+### The same two cells on the real-world datasets
+
+I1 and I2 are not R-MAT-only. The batch draw for a file is a degree-weighted
+generator rather than a second generator stream, but the gamma selection and
+the stream cut that follow are the same code, so both cells run unchanged on
+every dataset. Measured, 10% batch, 6 windows, one run per cell per dataset:
+
+```
+dataset              batch_E      top1_share      edges_per_src        top_src_share
+                                  I1  ->  I2      I1 (flat) -> I2      I1 -> I2
+rmat s22           6,415,189   0.4697  0.7919   2.704-2.712 -> 5.20-9.76   0.0006 -> 0.0039-0.0151
+web-Google           864,410   0.1760  0.4737   1.300-1.303 -> 1.99-2.61   0.0007 -> 0.0077-0.0413
+wiki-Talk            931,913   0.5693  0.9543   1.935-1.949 -> 7.70-12.69  0.0072 -> 0.0261-0.0822
+soc-twitter-2010  53,005,109   0.5711  0.8922   3.856-3.861 -> 8.93-17.25  0.0009 -> 0.0064-0.0212
+roadNet-CA           553,321   0.3411  0.3755   1.026-1.028 -> 1.04-1.10   0.0000 -> 0.0000-0.0001
+roadNet-TX           384,332   0.3295  0.3606   1.027-1.028 -> 1.04-1.10   0.0000 -> 0.0000-0.0002
+europe_osm        10,810,932   0.0370  0.0455   1.069-1.070 -> 1.10-1.24   0.0000 -> 0.0000
+```
+
+Every dataset produced the hot, quiet, hot, quiet, hot, quiet sequence, and
+every I1 window landed within half a percent of an even cut. The I2 hot to
+quiet ratios against the 4.0 the weights predict:
+
+```
+rmat s22           3.82  3.92  4.56
+web-Google         4.10  3.99  4.65
+soc-twitter-2010   3.94  4.12  4.67
+```
+
+TWO CLASSES OF DATASET, AND THE TABLE SPLITS THEM. The four heavy-tailed
+graphs separate hard: `wiki-Talk` goes from 0.57 to 0.95 top-1% share with
+`edges_per_src` rising sixfold, and `soc-twitter-2010` from 0.57 to 0.89. The
+three road graphs barely move, 0.34 to 0.38 on roadNet-CA and 0.037 to 0.046
+on europe_osm, because `(degree + 1)^0.5` cannot do much when degree is
+physically bounded by how many ways meet at an intersection. So I2 very
+nearly collapses onto I1 on a road network, and a figure that shows the two
+cells side by side on `europe_osm` is showing one cell twice. That is a
+property of the graph and not a defect of the knob, and it is worth saying in
+the paper rather than hiding: hub concentration is not a dial you can turn on
+a bounded-degree topology.
+
+`it-2004_edges_symmetric.csv` has no row yet; its run was interrupted.
+
+### Footprint is expected to differ too, and is not measured yet
+
+I2 touches far fewer distinct majors per window than I1: 178,400 to 208,016
+in an I2 hot window against 394,966 in an I1 window on R-MAT scale 22, and
+the same split shows up on every heavy-tailed dataset in the table above.
+Those counts come from `graph_source` and are sound.
+
+What does NOT follow from them is a footprint number. A resident-bytes
+comparison between the two cells has to be taken under `LANCE_FLAGS`, and no
+such run exists yet, so this section states the expectation and no figures.
+Fewer distinct majors should mean fewer allocations, but `partition`,
+`iceberg` and `rmm_pool` all change how bytes are reserved, and with
+`rmm_pool` on `cudaMemGetInfo` reports the pool rather than the structure,
+which is exactly the trap described under "LANCE runs behind an RMM pool"
+below. Any ratio quoted before that run happens is void.
+
+### Two remaining gaps
+
+Stated rather than filled: the per-tier counts at `gamma = 1.5` are
+unmeasured, and the windows after a hub's peak are unmeasured individually,
+since the diagnostic reports only the peak and the number of windows
+touched.
+
+### Every run of these two cells goes through LANCE_FLAGS
+
+The stream statistics above are produced by `graph_source` before a single
+LANCE flag is read, so they are the same whatever the structure is built
+with. Nothing else is. `partition`, `iceberg` and `rmm_pool` all default OFF
+in the benchmark binary and are all ON in the sweep, so a binary invoked by
+hand is not measuring the paper's configuration:
+
+```
+--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool
+```
+
+That is `LANCE_FLAGS` in `run_insertion.sh`, it is not optional, and any
+timing or footprint figure taken without it is void. See "Partition and
+iceberg are on" below for the measurements behind the choice.
+
+## Which edges land together: `--stream_order`
+
+`--stream_hot` decides HOW MANY edges a window gets. It says nothing about
+WHOSE edges they are, and for every structure here that second question is
+the one that sets the cost, because it decides how many distinct majors a
+window touches and therefore how many buckets, blocks or segments the batch
+has to open. `--stream_order` is that second knob and the two are
+independent.
+
+| order | how a timestamp is drawn | what a window looks like |
+| --- | --- | --- |
+| `uniform` (default) | every edge gets its own independent random time | a uniformly random subset of the batch; consecutive edges share almost no endpoint |
+| `bursty` | every VERTEX wakes at a random time, and an edge arrives when the earlier of its two endpoints wakes | a few vertices deliver many edges at once, so a hub that wakes early hands over its whole neighbourhood inside one window |
+
+`uniform` is a shuffle, and it is the order every published measurement of
+these seven systems was taken under. It is also the order a real feed never
+has: arrivals are correlated, the same vertex fires repeatedly within a short
+span, and a community grows together. `bursty` is that shape, built from the
+only correlation a plain edge list can support, which is the endpoints
+themselves. None of our seven real-world files carries a time column, so for
+them the order has to be synthesised either way.
+
+The wake time is passed through the Beta(1,2) CDF before it is used. Taking
+the minimum of two uniform draws biases it towards zero, and without that
+correction `bursty` would quietly pile edges into the early windows and read
+as a hot period nobody asked for. With it, `--stream_order bursty
+--stream_hot 0` still gives near-equal windows, so the two knobs can be moved
+one at a time.
+
+## Which edges are in the batch at all: `--batch_gamma`
+
+`--stream_order` changes WHEN an edge arrives. It does not change which edges
+exist, so a vertex's final degree is identical under `uniform` and `bursty`.
+`--batch_gamma` is the knob that changes the batch itself.
+
+Both batch draws give a vertex new edges in proportion to the edges it
+already holds. That is one specific workload, and a real burst is not spread
+over the whole degree distribution: a few vertices take almost all of it. So
+the composition needs a knob of its own.
+
+The batch is built by taking `want` edges out of a candidate pool, and that
+selection is a uniform shuffle followed by a prefix. `--batch_gamma G`
+replaces the shuffle key with
+
+```
+k = u^(1/w),   u uniform on (0,1],   w = (base_out_degree(major) + 1)^(G - 1)
+```
+
+and keeps the `want` largest keys. That is weighted sampling without
+replacement with weight `w`, by Efraimidis and Spirakis. At `G = 1` the weight
+is 1 and the key is just `u`, so the selection is a uniform random subset,
+which is exactly what the shuffle already did. Raising `G` pulls the batch
+toward high-degree majors continuously, with no jump at 1. It is the same
+selection for R-MAT and for the real-world files, because both already produce
+a pool and both have a base degree.
+
+A weight rather than a top-k cutoff, because a cutoff would make the active
+set an extra parameter and would put a hard edge in the degree distribution
+that nothing in a real feed has. An exponent leaves every vertex reachable and
+degrades to the current draw at its own default, so one run of the sweep still
+reproduces every number already measured. `G <= 1` takes the existing path
+untouched.
+
+Every run emits one `BATCH` line before anything is inserted, carrying
+`gamma`, `batch_E`, and `top1_share`, the share of the batch whose major sits
+in the top 1% of vertices by BASE out-degree. That set is fixed before the
+batch is drawn, so the column is comparable across gammas and across
+datasets, and it must rise with `G`. Measured, R-MAT scale 22, 10% batch:
+
+| `--batch_gamma` | `top1_share` |
+| --- | --- |
+| 1.0 | 0.4697 |
+| 1.1 | 0.5445 |
+| 1.2 | 0.6161 |
+| 1.3 | 0.6821 |
+| 1.5 | 0.7919 |
+| 2.0 | 0.9385 |
+| 3.0 | 0.9946 |
+
+Per vertex, the same change seen from the other side. The largest hub in the
+graph starts at out-degree 50877 and gains 3635 edges at `G = 1`, a 7.1%
+growth, against 34235 edges at `G = 2`, a 67.3% growth, out of the same total
+batch of 6415189 edges. The batch size does not move with `G`; only who
+receives it does.
+
+## Every `STREAM` row says what was in its window
+
+Neither knob is visible in a time, so neither has to be taken on trust. Each
+`STREAM` line carries the contents of its own window, measured outside every
+timer and identical across the seven baselines because they all read the same
+stream:
+
+| column | what it is for |
+| --- | --- |
+| `window_E`, `window_pct` | the window's size and its share of the batch. At `--stream_hot 0` every `window_pct` sits near `100/N`; the SPREAD of this column is the hot/quiet split |
+| `period` | `hot` when the window holds more than the mean window, `quiet` otherwise. A plain threshold rather than a quantile, so it means the same thing at every `N` and can be checked by hand against `window_pct` |
+| `distinct_srcs`, `edges_per_src` | distinct majors in the window, and edges per major. This is the burst evidence: a shuffle sits just above the graph's mean out-degree per window because almost every edge brings a major of its own, and `bursty` rises above it |
+| `top_src_share` | the busiest major's share of the window, which catches one hub dumping its neighbourhood even when the mean barely moves |
+
+Measured, R-MAT scale 22, 10% batch, 5 windows, `--stream_hot 0`:
+
+| order | `edges_per_src` across the five windows | `top_src_share` |
+| --- | --- | --- |
+| `uniform` | 2.910, 2.917, 2.913, 2.916, 2.915 | 0.0005 to 0.0006 |
+| `bursty` | 3.404, 3.505, 3.611, 3.773, 4.122 | 0.0007 to 0.0013 |
+
+`uniform` is flat, which is what a shuffle has to be: every window is the same
+random subset of the same graph. `bursty` is both higher and rising, because
+the hubs have the most edges and so the windows that keep arriving late are
+the ones left holding a shrinking set of busier majors.
 
 A full sweep runs for hours. Start it detached and it survives a lost
 connection:

@@ -450,6 +450,35 @@ __device__ void intersectCount(vertexId_t const*const uNodes, vertexId_t const*c
 
 /// Marking duplicate edges within the batch.
 /// Assumes that edges are non-weighted and should not be counted multiple times.
+/* NOTE: MODIFIED FROM THE ORIGINAL. The LAST element of the mask was never
+ * written, and it is read.
+ *
+ * An entry is marked by comparing it with the one ABOVE it, so the original
+ * guard `tid < batchsize-1` correctly skips the comparison for the final entry
+ * -- but it also skips the WRITE, leaving indDuplicate[batchsize-1] holding
+ * whatever was in the arena. Two kernels then read it as a mask: intersectCount
+ * takes it as `mask` and mergeYintoX as `ymask`.
+ *
+ * When that stale byte is non-zero the final batch edge is treated as a
+ * duplicate and skipped by the merge, while markDuplicates' atomicAdd never
+ * added it to vNumDuplicates. So `increment` in deviceUpdatesMerge is one too
+ * high and getUsed() counts a slot the merge never wrote. The count then reads
+ * that slot and dereferences getAdj() at whatever id it finds.
+ *
+ * Observed at R-MAT scale 14, the second window, as getUsed()=18 on a vertex
+ * whose slot 17 held -1, followed by an illegal access inside
+ * callDeviceAllTriangles. It is invisible on the unsorted insertion path, which
+ * does not use this mask, and it moved whenever anything else changed the heap
+ * layout, which is why it looked like a bug in the triangle count.
+ *
+ * The final entry has nothing above it to equal, so 0 is both the fix and the
+ * correct value.
+ *
+ * ORIGINAL:
+ *   if (tid < batchsize-1) {
+ *       ... as below ...
+ *   }
+ */
 __global__ void markDuplicates(BatchUpdateData* bud)
 {
 	length_t batchsize = *(bud->getBatchSize());
@@ -461,6 +490,9 @@ __global__ void markDuplicates(BatchUpdateData* bud)
 	    Y_[tid] = (Y[tid] == Y[tid+1] && X[tid] == X[tid+1]);
 	    // TODO: try using an if condition to reduce number of writes
 	    atomicAdd( bud->getvNumDuplicates() + X[tid], Y_[tid] );
+	}
+	else if (tid == batchsize-1) {
+		bud->getIndDuplicate()[tid] = 0;
 	}
 }
 

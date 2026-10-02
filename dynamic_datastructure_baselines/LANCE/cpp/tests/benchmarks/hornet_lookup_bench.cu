@@ -135,6 +135,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const base  = graph_src::edges(source);
   auto const csr   = graph_src::host_csr(source);
   auto const* name = graph_src::label(source);
@@ -148,7 +150,50 @@ int main(int argc, char** argv)
   HornetGPU hornet(init);
 
   auto const pcts    = scanning::parse_pcts(args.pcts);
-  auto const slices  = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices  = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
+
+
+  // WHAT THE STRUCTURE HAS BEEN THROUGH BEFORE THE PROBE, which is the state
+  // a point query runs against and is not a property of the query.
+  // --lookup_history slide turns this pipeline into the sliding window of
+  // PVLDB 11(1):107-120: every window expires a slice of the base of its own
+  // size before admitting its arrivals, so the live edge count is the same at
+  // every probe and the only thing that separates the first probe from the
+  // last is what the structure has been through. Under the default, insert,
+  // nothing is expired and probe cost mixes size with history.
+  //
+  // IT HAS TO RUN BEFORE query_init, which draws its base hits from the base
+  // edges this plan never takes. A base hit is recorded as present at every
+  // window, and an expired one would make that answer false. See
+  // graph_source.h.
+  auto const slide = std::strcmp(args.lookup_history, "slide") == 0;
+  if (slide) {
+    // THE ARRIVALS CANNOT OUTNUMBER THE BASE. delete_init indexes its expiry
+    // permutation modulo the base size, so a stream larger than the graph
+    // would expire the same edge twice and the live count would fall instead
+    // of holding. --pcts 100 is the largest this protocol admits.
+    int64_t plan_E = 0;
+    for (auto const& sl : slices) { plan_E += sl.count; }
+    if (plan_E > base.num_edges) {
+      std::fprintf(stderr,
+                   "--lookup_history slide needs the stream to fit in the base: stream has %lld "
+                   "edges and the base has %lld; lower --pcts\n",
+                   static_cast<long long>(plan_E),
+                   static_cast<long long>(base.num_edges));
+      graph_src::destroy(source);
+      return 1;
+    }
+    auto const n_plan = graph_src::delete_init(
+      source, graph_src::DeleteFrom::base, graph_src::QueryMix::hits, 0, 20261001u);
+    if (n_plan < static_cast<int>(slices.size())) {
+      std::fprintf(stderr,
+                   "the expiry plan covers %d windows and the stream has %zu\n",
+                   n_plan,
+                   slices.size());
+      graph_src::destroy(source);
+      return 1;
+    }
+  }
 
   auto const mix  = (std::strcmp(args.lookup_mix, "hits") == 0)   ? graph_src::QueryMix::hits
                     : (std::strcmp(args.lookup_mix, "misses") == 0) ? graph_src::QueryMix::misses
@@ -156,14 +201,15 @@ int main(int argc, char** argv)
   auto const draw = (std::strcmp(args.lookup_draw, "vertex") == 0)
                       ? graph_src::QueryDraw::vertex_uniform
                       : graph_src::QueryDraw::edge_uniform;
-  auto const n_q = graph_src::query_init(source, mix, draw, args.queries, 20260929u);
+  auto const n_q = graph_src::query_init(
+    source, mix, draw, graph_src::parse_query_from(args.lookup_from), args.queries,
+    20260929u);
   if (n_q <= 0) {
     std::fprintf(stderr, "no queries generated\n");
     graph_src::destroy(source);
     return 1;
   }
   auto const q     = graph_src::queries(source);
-  auto const* h_want = graph_src::host_query_expected(source);
 
   // vid_t is int and graph_source hands back int32_t, the same width, so the
   // query arrays are used directly rather than copied.
@@ -174,16 +220,17 @@ int main(int argc, char** argv)
   cudaMalloc(&d_found, static_cast<size_t>(n_q));
   std::vector<uint8_t> h_found(static_cast<size_t>(n_q));
 
-  int64_t expect_found = 0;
-  for (int64_t i = 0; i < n_q; ++i) { expect_found += (h_want[i] != 0) ? 1 : 0; }
 
   char note[160];
-  std::snprintf(note, sizeof(note), "queries=%lld", static_cast<long long>(n_q));
+  std::snprintf(note, sizeof(note), "queries=%lld hot=%.2f order=%s", static_cast<long long>(n_q), args.stream_hot, args.stream_order);
 
   int constexpr BLOCK = 256;
   auto const grid     = static_cast<unsigned>((n_q + BLOCK - 1) / BLOCK);
 
   int64_t cum = 0;
+  // EXPIRATIONS SO FAR, from the plan rather than from each structure's own
+  // counter; see the note on live_edges in lookup_report.h.
+  int64_t expired = 0;
   for (auto const& sl : slices) {
     auto const win = graph_src::stream_window(source, sl.w);
 
@@ -202,6 +249,44 @@ int main(int argc, char** argv)
     cudaMemcpy(w_ps, win.d_srcs, wbytes, cudaMemcpyDeviceToDevice);
     cudaMemcpy(w_pv, win.d_dsts, wbytes, cudaMemcpyDeviceToDevice);
     cudaDeviceSynchronize();
+
+    // EXPIRE FIRST, THEN ADMIT, the order the sliding window states: "we need
+    // to update the graph by deleting expired edges and inserting arrived
+    // edges". Expiring first also keeps the live count from ever rising above
+    // the constant it is meant to hold, so no probe sees a graph larger than
+    // the one window 0 saw.
+    //
+    // STAGED INTO ITS OWN BUFFERS for the same reason the admit half above
+    // is: erase takes non-const pointers and sorts the batch in place, so
+    // handing it graph_source's expiry window would reorder the plan every
+    // other baseline reads.
+    double delete_ms = -1.0;
+    if (slide) {
+      auto const del   = graph_src::delete_window(source, sl.w);
+      auto const n_del = static_cast<size_t>(del.num_edges);
+      if (n_del > 0) {
+        vid_t* d_ps = nullptr;
+        vid_t* d_pv = nullptr;
+        auto const dbytes = n_del * sizeof(vid_t);
+        cudaMalloc(&d_ps, dbytes);
+        cudaMalloc(&d_pv, dbytes);
+        cudaMemcpy(d_ps, del.d_srcs, dbytes, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(d_pv, del.d_dsts, dbytes, cudaMemcpyDeviceToDevice);
+        cudaDeviceSynchronize();
+
+        auto const d0 = std::chrono::steady_clock::now();
+        UpdatePtr dptr(static_cast<degree_t>(n_del), d_ps, d_pv);
+        Update dupd(dptr);
+        hornet.erase(dupd, true /* removeBatchDuplicates */);
+        cudaDeviceSynchronize();
+        auto const d1 = std::chrono::steady_clock::now();
+        delete_ms     = std::chrono::duration<double, std::milli>(d1 - d0).count();
+
+        cudaFree(d_ps);
+        cudaFree(d_pv);
+      }
+      expired += graph_src::delete_expected_removed(source, sl.w);
+    }
 
     auto const w0 = std::chrono::steady_clock::now();
     UpdatePtr wptr(static_cast<degree_t>(sl.count), w_ps, w_pv);
@@ -239,6 +324,13 @@ int main(int argc, char** argv)
     cum += sl.count;
     auto const insert_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
 
+    // THE ANSWER AT THIS WINDOW. Half the queries ask about edges this
+    // pipeline inserts, and those are a legitimate miss until their own
+    // window lands, so the expected answer moves with w instead of being one
+    // constant for the whole run. Rebuilt outside both timers.
+    auto const* h_want      = graph_src::host_query_expected(source, sl.w);
+    auto const expect_found = graph_src::query_expected_count(source, sl.w);
+
     auto hdev = hornet.device();
 
     // NO INDEX. Nothing can be rebuilt without rebuilding the graph.
@@ -258,14 +350,25 @@ int main(int argc, char** argv)
       n_found += (h_found[i] != 0) ? 1 : 0;
       wrong += (h_found[i] != h_want[i]) ? 1 : 0;
     }
-    lookup::emit(lookup::Lookup{
+    auto row = lookup::Lookup{
       "HORNET", name, sl.pct, sl.w, sl.n_windows,
       base.num_vertices, base.num_edges, sl.count, cum,
       insert_ms, 0.0,
       std::chrono::duration<double, std::milli>(t1 - t0).count(),
-      n_q, n_found, expect_found, wrong,
+      n_q, graph_src::query_base_count(source), graph_src::query_batch_count(source),
+      n_found, expect_found, wrong,
       lookup::device_used_bytes() - before_build,
-      args.lookup_mix, args.lookup_draw, "scan", note});
+      args.lookup_mix, args.lookup_draw, args.lookup_from, "scan", note};
+    // SET BY NAME, not by position: see the note at the end of Lookup.
+    row.delete_ms  = delete_ms;
+    // THE WHOLE SLIDE, which for a two-entry-point API is the sum of its
+    // halves. delete_ms is -1 when the window had nothing to expire, so the
+    // sum is only taken when there was a delete to add. fused stays 0: see
+    // the note at the end of Lookup for which two of the seven are not.
+    row.update_ms  = (delete_ms < 0.0) ? insert_ms : (insert_ms + delete_ms);
+    row.live_edges = slide ? (base.num_edges + cum - expired) : int64_t{-1};
+    row.history    = args.lookup_history;
+    lookup::emit(row, graph_src::window_stats(source, sl.w));
   }
 
   cudaFree(d_found);

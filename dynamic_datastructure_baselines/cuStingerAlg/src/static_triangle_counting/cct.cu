@@ -142,11 +142,23 @@ __device__ int fixStartPointIP(const length_t uLength, const length_t vLength,
 	return (uBigger + vBigger);
 }
 
+/* NOTE: MODIFIED FROM THE ORIGINAL. `triangles` widened from `int*` to
+ * `triangle_t*`, which is the type its only caller actually passes.
+ *
+ * singleIntersection declares its accumulator as triangle_t and hands it over
+ * here by address. That compiled only while triangle_t WAS int; now that it is
+ * int64_t -- see the note in cct.hpp for why it had to be -- the old signature
+ * is a type error. This changes no arithmetic: the value accumulated here is
+ * one thread's share of a single intersection and fits either width.
+ *
+ * ORIGINAL:
+ *   int * const __restrict__ triangles, int found)
+ */
 __device__ void intersectPath(const length_t uLength, const length_t vLength,
     vertexId_t const * const __restrict__ uNodes, vertexId_t const * const __restrict__ vNodes,
     length_t * const __restrict__ uCurr, length_t * const __restrict__ vCurr,
     int * const __restrict__ workIndex, int * const __restrict__ workPerThread,
-    int * const __restrict__ triangles, int found)
+    triangle_t * const __restrict__ triangles, int found)
 {
   if((*uCurr < uLength) && (*vCurr < vLength)){
     int comp;

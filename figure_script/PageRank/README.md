@@ -10,8 +10,82 @@ specific to PageRank is documented here.
 
 | | |
 |---|---|
-| container | `lucid_burnell` |
-| conda env | `ppopp-dynamic-graph` |
+| container | `$LANCE_CONTAINER` |
+| conda env | `$LANCE_CONDA_ENV`, default `ppopp-dynamic-graph` |
+
+---
+
+## Paper figures produced here
+
+### Figure 6. PageRank on a mutated structure, under I1 and I2
+
+**Measures.** One PageRank per window, on the structure as the pipeline left
+it, for each of the two arrival models. This is the first figure in the paper
+that measures a consequence rather than the structure itself: Figures 1
+through 5 ask what an insertion, a scan, a lookup and their variance cost, and
+this one asks whether an algorithm can still run over what is left.
+
+**The conversion is inside the number.** That is the point of the figure and
+it is the survey's own rule, that the time for transforming data
+representations is incorporated into the latency as a penalty. A baseline that
+must flatten itself before it can iterate pays for that here, where in the
+scan study it would not. The split is still reported, so the penalty is
+visible rather than only folded in.
+
+**Six baselines, not seven.** LPMA's only PageRank is a vendored copy of
+nvgraph's over a host CSR, with no seam where different storage could be
+substituted and no row offsets to retarget it onto. There is no LPMA row to
+have, and the reasoning is in its own section below.
+
+**Flags.**
+
+```bash
+./run_pagerank.sh --figure 6
+```
+
+which is `--scales "22 23 24 25 26 27" --pcts "0.1 1 10" --windows 10` run
+once under I1 and once under I2.
+
+**Plotted from.** `pr_Medges_per_s`, not `total_ms`. The stop constant has no
+shared unit across these seven systems and each one keeps the constant its own
+authors chose, so they do not run the same number of iterations and a total
+compares different amounts of work. The rate divides by `live_edges * iters`,
+which removes that difference, and it divides into `total_ms` rather than
+`pr_ms`, so the conversion penalty is inside the plotted number rather than
+sitting beside it. `iters` and `ref_iters` stay on every row, so a baseline
+that converged early is visible rather than averaged in.
+
+**One point per percentage, not one per window.** The bench emits a PageRank
+after every window, so a cell is ten rows, and those ten are not comparable
+with each other for the reason below. The x axis is the batch percentage and a
+cell's point is its last window's row, where the whole percentage is in. The
+intermediate rows stay in the log as the per-window trace.
+
+**The same scales and the same ladder as Figure 3, deliberately.** Figure 3's
+scan and this PageRank are both enumeration, one pass against fifty, so
+putting them on identical graphs and identical mutation amounts is what lets
+the two be read together. The 40 and 80 percent rungs are left off the preset
+rather than removed from the script, because PageRank runs after *every*
+window, so a cell costs windows times iterations and the ladder is cumulative
+on one structure. `--pcts` still reaches them.
+
+**What this protocol cannot separate.** The pipeline inserts and never
+expires, so the graph grows as the ladder is walked and PageRank cost mixes
+size with history. That is why the window index cannot be an axis: a later
+window is both more mutated and larger, and nothing in the row says which of
+the two moved the time. A point is comparable with the point at the same
+percentage under the other arrival model, and with the other baselines at the
+same percentage, and with nothing else. Separating size from history needs the
+sliding window Figure 4 uses, and no PageRank bench has a deletion path:
+`--lookup_history` is read by the lookup benches only.
+
+**Relates to.** The survey's Figure 9, which is the same three analytics on
+the same seven systems with the same conversion penalty, and GPMA's own
+downstream experiment, which is where running the analytic on a graph that has
+been churned rather than freshly built comes from.
+
+**Ours.** The two arrival models, and `--pr_grain`, which is LANCE's own
+ablation rather than anything either paper asks for.
 
 ---
 
@@ -20,7 +94,9 @@ specific to PageRank is documented here.
 ```bash
 cd figure_script/PageRank
 ./run_pagerank.sh                      # scales 24 and 25, the full ladder
+./run_pagerank.sh --figure 6           # the figure this directory produces
 ./run_pagerank.sh --scales 24
+./run_pagerank.sh --arrivals "I1 I2"   # the two named arrival models
 ./run_pagerank.sh --pcts "0.1 1 10"
 ./run_pagerank.sh --windows 5
 ./run_pagerank.sh --only MOLT
@@ -215,12 +291,16 @@ with each implementation's own residual definition.
       `max_rel_err` is always reported so the figure is visible rather than
       hidden behind a verdict. The cheap always-on check is `ranked_V`, that
       every vertex came back with a finite positive rank.
-- [ ] Write the remaining five benches: LANCE, Hornet, faimGraph, GPMA,
+- [x] Write the remaining five benches: LANCE, Hornet, faimGraph, GPMA,
       cuSTINGER. Each needs only `<baseline>_pagerank_bench.cu`; the CMake slot
-      and the run script pick it up automatically.
-- [ ] Add `ConfigureBaselineBench(MOLT_PAGERANK_BENCH ...)` when LANCE's bench
+      and the run script pick it up automatically. All six sources are now in
+      `tests/benchmarks`; LPMA has none and will not.
+- [x] Add `ConfigureBaselineBench(MOLT_PAGERANK_BENCH ...)` when LANCE's bench
       exists. It is unconditional in CMakeLists.txt, unlike the per-baseline
       slot, so it cannot be added before the source.
+- [ ] A `--pr_history slide`, so Figure 6 can hold the live edge count fixed
+      the way Figure 4 does and separate degradation from growth. Six benches
+      need it; the deletion calls already exist in the deletion study.
 - [ ] Switch cuSTINGER to its directed contribution operator.
 - [ ] The host reference currently implements Gunrock's recurrence. Each
       remaining baseline stops on its own rule and holds its own thing in the

@@ -15,6 +15,7 @@
 
 #include "benchmarks/bench_args.h"
 #include "benchmarks/scan_report.h"
+#include "benchmarks/scan_sample.h"
 #include "benchmarks/scan_stages.h"
 #include "benchmarks/scan_verify.h"
 #include "utilities/graph_source.h"
@@ -83,13 +84,20 @@ __global__ void scan_kernel(cuStinger* cs,
 // `walk_ms` is the traversal and `scan_ms` is the traversal plus the store.
 // The checksum is what keeps the loads from being dead once nothing is
 // written; the count is what `scanned_E` is checked against.
+//
+// @p list, when it is not null, names the vertices to visit and @p nv is how
+// many of them there are. That is the query half of a mixed batch: the same
+// block-per-vertex walk, over a drawn sample instead of over everything. Null
+// keeps the whole-graph walk, where the block index IS the vertex.
 __global__ void walk_kernel(cuStinger* cs,
                             vertexId_t nv,
                             unsigned long long* n_out,
-                            unsigned long long* sum_out)
+                            unsigned long long* sum_out,
+                            int32_t const* list = nullptr)
 {
   unsigned long long cnt = 0, sum = 0;
-  for (vertexId_t v = blockIdx.x; v < nv; v += gridDim.x) {
+  for (vertexId_t i = blockIdx.x; i < nv; i += gridDim.x) {
+    auto const v   = (list == nullptr) ? i : static_cast<vertexId_t>(list[i]);
     auto const n   = cs->dVD->getUsed()[v];
     auto const adj = cs->dVD->getAdj()[v]->dst;
     for (length_t e = threadIdx.x; e < n; e += blockDim.x) {
@@ -110,6 +118,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const csr   = graph_src::host_csr(source);
   auto const* name = graph_src::label(source);
 
@@ -139,7 +149,20 @@ int main(int argc, char** argv)
   auto* d_cs    = custing.devicePtr();
 
   auto const pcts   = scanning::parse_pcts(args.pcts);
-  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
+
+  // THE QUERY HALF OF THE BATCH, off unless --scan_ratio asks for it; see
+  // scan_sample.h. The base degrees come straight from the CSR offsets, and
+  // each window's from its device copy, which is the same window
+  // host_stream_window returns and is read here only to bump the table.
+  scanning::reject_verify_with_sampling(args.verify, args.scan_ratio);
+  scanning::Sampler sampler(args.scan_ratio, static_cast<uint64_t>(args.scan_seed),
+                            csr.num_vertices);
+  scanning::DegreeTable degs;
+  if (sampler.on()) {
+    degs.init(csr.num_vertices);
+    degs.seed_from_host_offsets(csr.offsets);
+  }
 
   // Every edge handed to the structure, so the scan can be checked against the
   // input and not only against a count. The base arrives as a host CSR here,
@@ -181,6 +204,46 @@ int main(int argc, char** argv)
       }
       given.resize(at + static_cast<size_t>(wn));
       thrust::copy(h.begin(), h.end(), given.begin() + at);
+    }
+
+    // THE MIXED BATCH. The walk alone, over the drawn sample, with no
+    // materialising pass; see scan_report.h for why that mode has no scan_ms.
+    if (sampler.on()) {
+      auto const dwin = graph_src::stream_window(source, sl.w);
+      degs.add(dwin.d_srcs, dwin.num_edges);
+      int64_t k         = 0;
+      auto const* d_smp = sampler.draw(scanning::scan_ops(wn, args.scan_ratio), sl.w, &k);
+
+      // INDEX. The degree read and the prefix sum, which cuStinger needs
+      // before it can place anything and which is whole-graph for it exactly
+      // as every other baseline's index pass is. See molt_scan_bench.cu.
+      auto const si0 = std::chrono::steady_clock::now();
+      thrust::device_vector<length_t> s_used(nv, 0);
+      take_used_kernel<<<4096, 256>>>(d_cs, thrust::raw_pointer_cast(s_used.data()), nv);
+      cudaDeviceSynchronize();
+      auto const si1 = std::chrono::steady_clock::now();
+
+      thrust::device_vector<unsigned long long> s_acc(2, 0ULL);
+      auto* d_sacc = thrust::raw_pointer_cast(s_acc.data());
+      walk_kernel<<<65535, 32>>>(d_cs, static_cast<vertexId_t>(k), d_sacc, d_sacc + 1, d_smp);
+      cudaDeviceSynchronize();
+
+      s_acc[0] = 0; s_acc[1] = 0;
+      auto const sk0 = std::chrono::steady_clock::now();
+      walk_kernel<<<65535, 32>>>(d_cs, static_cast<vertexId_t>(k), d_sacc, d_sacc + 1, d_smp);
+      cudaDeviceSynchronize();
+      auto const sk1 = std::chrono::steady_clock::now();
+
+      scanning::emit(scanning::Scan{
+        "cuStinger", name, sl.pct, sl.w, sl.n_windows,
+        csr.num_vertices, csr.num_edges, wn, cum,
+        std::chrono::duration<double, std::milli>(w1 - w0).count(),
+        std::chrono::duration<double, std::milli>(si1 - si0).count(), -1.0,
+        static_cast<int64_t>(s_acc[0]), degs.sum_over(d_smp, k),
+        scanning::device_used_bytes() - before_build, -1, "dynamic; no balancer",
+        std::chrono::duration<double, std::milli>(sk1 - sk0).count(),
+        args.scan_ratio, k});
+      continue;
     }
 
     // INDEX. Everything done before a neighbor is read, including the output

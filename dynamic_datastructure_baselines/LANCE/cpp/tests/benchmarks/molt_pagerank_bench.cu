@@ -112,6 +112,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const base  = graph_src::edges(source);
   auto const* name = graph_src::label(source);
 
@@ -199,7 +201,7 @@ int main(int argc, char** argv)
 
   // THE LADDER, walked once on one structure; see scan_stages.h.
   auto const pcts   = scanning::parse_pcts(args.pcts);
-  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
 
   rmm::device_uvector<result_t> pr(nv, handle.get_stream());
 

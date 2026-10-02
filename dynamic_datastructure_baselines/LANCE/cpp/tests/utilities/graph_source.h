@@ -140,6 +140,53 @@ Csr device_csr(Source* src);
 EdgeList insert_batch(Source* src, double fraction);
 EdgeList host_insert_batch(Source* src, double fraction);
 
+// HOW HARD THE BATCH LEANS ON HUBS, as one continuous knob.
+//
+// Both draws above give a vertex new edges in proportion to the edges it
+// already holds. That is one specific workload and the paper should not be
+// able to claim it is the only one, because a real burst is not spread over
+// the whole degree distribution: a few vertices take almost all of it.
+//
+// The batch is built by taking `want` edges out of a candidate pool, and
+// that selection is a uniform shuffle followed by a prefix. Replacing the
+// shuffle key with
+//
+//     k = u^(1/w),   u uniform on (0,1],   w = (base_out_degree(major) + 1)^(gamma - 1)
+//
+// and keeping the `want` LARGEST keys is weighted sampling without
+// replacement with weight w, by Efraimidis and Spirakis. At gamma = 1 the
+// weight is 1 and the key is just u, so the selection is a uniform random
+// subset, which is exactly what the shuffle already did. Raising gamma pulls
+// the batch towards high-degree majors continuously, with no jump at 1, and
+// it is the same selection for R-MAT and for a real-world file because both
+// already produce a pool and both have a base degree.
+//
+// WHY A WEIGHT AND NOT A TOP-K CUTOFF. A cutoff would make the active set an
+// extra parameter and would put a hard edge in the degree distribution that
+// nothing in a real feed has. An exponent leaves every vertex reachable and
+// degrades to the current draw at its own default, so one run of the sweep
+// still reproduces every number already measured.
+//
+// gamma <= 1 takes the existing path untouched, so nothing already measured
+// moves. Set it once, after the Source is created and before any batch is
+// asked for; it is part of the cache key, so changing it later regenerates.
+void set_batch_gamma(Source* src, double gamma);
+
+// IS THE CONCENTRATION REALLY THERE. Same reason the per-window statistics
+// exist: a knob that only shows up in a time cannot be checked. `top1_share`
+// is the share of the batch whose major sits in the top 1% of vertices by
+// BASE out-degree, a set fixed before the batch is drawn, so it is comparable
+// across gammas and across datasets. It rises with gamma by construction and
+// a run where it does not has not done what its flag says.
+struct BatchStats {
+  int64_t edges{0};
+  double gamma{1.0};
+  double top1_share{-1.0};
+  int64_t top1_cutoff_degree{-1};
+};
+
+BatchStats batch_stats(Source* src);
+
 // STREAMING: the insertion batch cut into consecutive time windows.
 //
 // The one-shot protocol above hands a structure a single batch. That is not
@@ -163,24 +210,147 @@ EdgeList host_insert_batch(Source* src, double fraction);
 // of small ones; 1.0 puts roughly three quarters of the edges in a quarter
 // of the windows.
 //
+// HOW THE BATCH ARRIVES, which is a different question from how much of it
+// arrives when. `hot` sets the SIZE of each window; this sets WHICH edges
+// land in the same one, and the two are independent.
+//
+//   uniform  every edge gets its own independent random timestamp, so
+//            sorting by it is a shuffle. A window is a uniformly random
+//            subset of the batch: consecutive edges touch unrelated
+//            vertices, and there are no bursts and no repeated endpoints
+//            beyond chance. This is the easy case for all seven structures,
+//            because the writes spread evenly over buckets and pages.
+//
+//   bursty   a VERTEX becomes active at a random time and takes its edges
+//            with it, so an edge arrives when its EARLIER endpoint wakes up.
+//            A hub that wakes early delivers its whole neighbourhood at
+//            once. Consecutive edges in a window then share endpoints, which
+//            is what concentrates writes on a few buckets, a few pages and a
+//            few slabs, and what produces the load imbalance a shuffle hides.
+//
+// WHY IT IS MODELLED RATHER THAN READ. GPMA (PVLDB 11(1):107-120) takes its
+// arrival order from the dataset's own time column. R-MAT has no such
+// column, and neither does any edge list in this project's dataset
+// directory: all seven are two columns, source and destination. So a
+// correlated order has to be synthesised, and synthesising one openly is
+// better than presenting the shuffle as if it were an arrival order.
+//
+// THE TWO KNOBS DO NOT CONTAMINATE EACH OTHER. The minimum of two uniforms
+// is Beta(1,2) and would pile mass into the early windows on its own, which
+// would read as a hot period that was never asked for. So the bursty
+// timestamp is pushed back through that distribution's CDF before `hot` is
+// applied, leaving the window sizes at `hot`=0 as even as the uniform
+// order's. See stream_init.
+enum class StreamOrder { uniform, bursty };
+
+// "uniform" or "bursty"; anything else, including null, gives uniform.
+StreamOrder parse_stream_order(char const* s);
+
+// WHERE THE BUSY PERIODS SIT, which `hot` alone cannot say.
+//
+// `hot` sets how uneven the window sizes are. It does not say where the
+// uneven part goes, and the original model could only put it in one place:
+// t = u^(1+hot) pushes mass monotonically towards 0, so the windows can only
+// come out large then steadily smaller. One burst followed by a decay.
+//
+// A real feed does not decay. It oscillates: a busy interval, an idle one,
+// another busy one. `alternating` gives that by dealing the edges to windows
+// in proportion to a per-window weight, 1 + hot on even windows and 1 on odd
+// ones, so a hot window is (1 + hot) times a quiet one and the pattern
+// repeats for as many windows as were asked for.
+//
+// Both shapes are kept. `monotone` is the original and stays the default, so
+// nothing already measured moves, and at hot = 0 the two are identical
+// because every weight is 1.
+//
+// The remap is monotone in t, so it composes with `order`: it moves a burst
+// of correlated edges from one window to another without breaking the
+// correlation that put them together.
+enum class StreamShape { monotone, alternating };
+
+// "alternating" or "monotone"; anything else, including null, gives monotone.
+StreamShape parse_stream_shape(char const* s);
+
+// Set once after the Source is created and before any stream is cut; it is
+// part of the stream cache key, so changing it later recuts.
+void set_stream_shape(Source* src, StreamShape shape);
+
 // Call stream_init first; it returns the number of windows actually
 // available, which can be fewer than asked for if the batch is small.
-int  stream_init(Source* src, double fraction, int n_windows, double hot);
+int stream_init(Source* src,
+                double fraction,
+                int n_windows,
+                double hot,
+                StreamOrder order = StreamOrder::uniform);
 EdgeList stream_window(Source* src, int w);
 EdgeList host_stream_window(Source* src, int w);
+
+// WHAT A WINDOW ACTUALLY CONTAINS, so neither knob has to be taken on trust.
+// Both are invisible in a timing column: a hot window is just a slow one
+// unless its size is reported, and a bursty window looks exactly like a
+// uniform one unless its endpoint concentration is. Computed once inside
+// stream_init, outside every timer, and identical across the seven
+// baselines because they all read the same stream.
+struct WindowStats {
+  int64_t edges{0};
+
+  // This window's share of the whole batch. At hot = 0 every window sits
+  // near 100/N; the SPREAD of this column is the hot/quiet split.
+  double pct_of_batch{0.0};
+
+  // "hot" when the window holds more than the mean window, "quiet"
+  // otherwise. A plain threshold rather than a quantile, so it means the
+  // same thing at every N and can be checked by hand against pct_of_batch.
+  char const* period{"quiet"};
+
+  // THE BURST EVIDENCE. distinct_srcs counts distinct majors in the window
+  // and edges_per_src is edges / distinct_srcs, so a shuffled order sits
+  // just above 1, because almost every edge brings a major of its own,
+  // while a bursty order rises with the degree of whichever hubs woke in
+  // that interval. top_src_share is the busiest major's share of the
+  // window, which catches one hub dumping its whole neighbourhood even when
+  // the mean barely moves.
+  int64_t distinct_srcs{0};
+  double edges_per_src{0.0};
+  double top_src_share{0.0};
+};
+
+WindowStats window_stats(Source* src, int w);
 
 // LOOKUP: a fixed set of point queries, "is edge (u,v) present", with the
 // answer known in advance so a correctness check needs no structure to
 // compare against.
 //
-// WHY THE ANSWER IS CONSTANT ACROSS THE PIPELINE. A hit is drawn from the
-// BASE graph and a miss is verified absent from the base AND from the whole
-// insertion batch, so neither can change its answer as windows land: nothing
-// is ever deleted, and the batch is the only thing inserted. One query set
-// therefore has one expected answer at every window and for every baseline,
-// which is what makes the check exact rather than a comparison against
-// another structure's opinion.
+// NOTE: the answer used to be constant across the pipeline because a hit was
+// drawn from the BASE graph only, never from the batch. That made the check
+// cheap but it also made it blind: not one query ever asked about an edge the
+// pipeline had just inserted, so a structure that silently dropped a batch
+// edge passed the correctness gate. The old rule is kept below, commented, as
+// the reason the expected answer is now a function of the window.
 //
+//   // HITS come from the base graph, never from the batch, so that a hit is
+//   // a hit at window 0 as well as at window 9. Drawing them from the batch
+//   // would make the expected answer depend on which window had landed.
+//
+// WHERE A QUERY COMES FROM, which is now independent of what its answer is.
+// A `base` query asks about the graph that was there before the pipeline
+// started; a `batch` query asks about an edge the pipeline itself inserts.
+// `both` is 50/50, so at mix `mixed` the set is four equal cells: base hit,
+// batch hit, base miss, batch miss.
+//
+// THE BATCH CELL IS WHERE --batch_gamma LANDS. An edge drawn uniformly from
+// the batch inherits whatever the batch draw concentrated on, so under a
+// hub-weighted gamma the batch queries ask about hubs, which is exactly where
+// that configuration put the insertion pressure.
+//
+// A BATCH MISS TAKES ITS MAJOR FROM THE BATCH, the way a base miss takes its
+// major from the base, so each half's misses ask about the same class of
+// vertex that half's hits do.
+enum class QueryFrom { base, batch, both };
+
+// "base" or "batch"; anything else, including nullptr, is `both`.
+QueryFrom parse_query_from(char const* s);
+
 // THE DRAW IS THE EXPERIMENT. Sampling the edge list uniformly weights a
 // vertex by its degree and so concentrates on hubs; sampling the vertex set
 // uniformly concentrates on the long tail, which at edge factor 16 is mostly
@@ -191,9 +361,24 @@ enum class QueryDraw { edge_uniform, vertex_uniform };
 
 // Generates `n` queries and caches them. Returns the number actually
 // available, which can be fewer than asked for if the graph is small.
+//
+// CALL IT AFTER stream_init, the way delete_init already requires, because
+// the batch cells need that window cut to know when their edge arrives. With
+// no cut in place the batch cells are skipped and the set falls back to
+// `base`, rather than guessing an arrival.
+//
+// AND AFTER delete_init WHEN THE PIPELINE EXPIRES ANYTHING. A base hit is
+// recorded as present at every window, which holds while nothing is deleted
+// and fails the moment an expiry runs: the same pair can be drawn as a hit
+// and then expired, and the per-window answer would report the resulting
+// miss as `wrong`. So when an expiry plan exists the hit cells are drawn from
+// the base edges that plan never takes. The exclusion is exact, not a
+// rejection loop, because delete_init records the positions it will take.
+// With no plan in place nothing changes and the draw is over the whole base.
 int64_t query_init(Source* src,
                    QueryMix mix,
                    QueryDraw draw,
+                   QueryFrom from,
                    int64_t n,
                    unsigned seed);
 
@@ -201,11 +386,93 @@ int64_t query_init(Source* src,
 EdgeList queries(Source* src);
 EdgeList host_queries(Source* src);
 
-// One byte per query, 1 where the edge is present in the base graph and 0
-// where it is absent from both the base and the batch. Device memory owned by
-// the Source.
-uint8_t const* query_expected(Source* src);
-uint8_t const* host_query_expected(Source* src);
+// How many of the set came from each population, after any short cell. Their
+// sum is the value query_init returned.
+int64_t query_base_count(Source* src);
+int64_t query_batch_count(Source* src);
+
+// One byte per query, 1 where the edge is present ONCE WINDOW @p w HAS
+// LANDED and 0 where it is not. A base hit is 1 at every window, a miss is 0
+// at every window, and a batch hit is 0 until its own window runs and 1
+// afterwards. Device memory owned by the Source and rebuilt only when @p w
+// changes, so calling it once per window costs one pass over the set.
+//
+// Pass w = -1 for the state before any window has landed, which is the base
+// graph alone.
+uint8_t const* query_expected(Source* src, int w);
+uint8_t const* host_query_expected(Source* src, int w);
+
+// How many queries that window expects to be present. Precomputed on the host
+// at query_init, so a bench does not need a reduction per window to report
+// the number its result is checked against.
+int64_t query_expected_count(Source* src, int w);
+
+// DELETION: one set of edges to remove per window, with the answer known in
+// advance exactly as the lookup query set has it.
+//
+// THE PIPELINE IS THE LOOKUP PIPELINE. The base graph is built, the insertion
+// batch is cut into the same time windows, and window w inserts the same edges
+// it would have inserted there. What is added is a second set per window, the
+// edges that window removes, so the insertion side of the two studies is
+// comparable row for row.
+//
+// LAG IS WHY THIS IS NOT INSERT-THEN-UNDO. At window w the set removed is the
+// one planned for window w - lag, so at lag 0 a window deletes the edges it
+// has just written and at lag 1 it deletes the previous window's. The
+// difference is not cache. A key just inserted sits where the INSERT put it,
+// which for a hash is the shortest probe in its bucket and for an adjacency
+// list is the far end of the list, so lag 0 is the best case for one family of
+// structures and the worst case for the other. Lag also decides whether the
+// graph grows at all: at 0 it returns to the base after every window and no
+// structure ever accumulates depth, which is the thing the window axis exists
+// to show. The plan runs for stream_windows + lag windows, the last `lag` of
+// which insert nothing and only drain.
+//
+// WHICH EDGES, AND IT MATTERS AS MUCH AS THE LAG. A base edge sits where the
+// BUILD put it and a batch edge sits where an INSERT put it, which are
+// different places in every one of these structures.
+//
+//   batch   window j removes exactly the edges insertion window j added
+//   base    window j removes a slice of a shuffled permutation of the base,
+//           sized like insertion window j. This is the sliding window of
+//           PVLDB 11(1):107-120 section 3, which expires the oldest edges
+//           while the newest arrive, and on a real-world file it is the only
+//           draw that removes real edges: insert_batch synthesises its pairs
+//           from the degree distribution, so the batch is not in the dataset.
+//   mixed   alternating, so one window covers both populations
+//
+// THE MIX IS THE LOOKUP MIX. `hits` removes edges that are present, `misses`
+// asks for pairs screened absent from the base and the whole batch, `mixed` is
+// 50/50 interleaved. Misses are what stop a deletion number from being a
+// hit-rate artifact: PVLDB's own Gunrock paper (IPDPS 2020) deletes randomly
+// generated pairs and reports that "the true number of deleted edges is much
+// lower than the number of randomly generated edges", so its rates are partly
+// a measure of how often the draw missed.
+//
+// NO EDGE IS REMOVED TWICE. The windows are disjoint slices of one plan, so a
+// `hits` entry is present when its window runs and absent afterwards, and the
+// expected answer is fixed before the pipeline starts exactly as the lookup's
+// is.
+enum class DeleteFrom { base, batch, mixed };
+
+// Call AFTER stream_init; it reuses that window cut. Returns the number of
+// pipeline windows, which is stream_windows + lag.
+int delete_init(Source* src, DeleteFrom from, QueryMix mix, int lag, unsigned seed);
+
+// The edges pipeline window @p w removes, empty for w < lag. Pairs with
+// delete_expected for the answers.
+EdgeList delete_window(Source* src, int w);
+EdgeList host_delete_window(Source* src, int w);
+
+// One byte per edge of that window, 1 where the edge is present and the
+// deletion must remove it, 0 where it is absent from the base and the batch
+// and the deletion must remove nothing.
+uint8_t const* delete_expected(Source* src, int w);
+uint8_t const* host_delete_expected(Source* src, int w);
+
+// How many of that window's edges are present, so a baseline that reports a
+// removed count has something exact to be checked against.
+int64_t delete_expected_removed(Source* src, int w);
 
 // "rmat s22 ef16" or the file's stem, for the report line.
 char const* label(Source* src);

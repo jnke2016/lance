@@ -16,6 +16,7 @@
 
 #include "benchmarks/bench_args.h"
 #include "benchmarks/scan_report.h"
+#include "benchmarks/scan_sample.h"
 #include "benchmarks/scan_stages.h"
 #include "benchmarks/scan_verify.h"
 #include "utilities/graph_source.h"
@@ -98,15 +99,21 @@ __global__ void row_scan_kernel(SIZE_TYPE const* row_offset,
   }
 }
 
+// @p list, when it is not null, names the rows to walk and @p row_num is how
+// many of them there are. A GPMA row IS a vertex's neighbour list, so a drawn
+// sample of vertices is a drawn sample of rows and the walk is unchanged
+// otherwise. Null keeps the whole-array walk.
 __global__ void row_walk_kernel(SIZE_TYPE const* row_offset,
                                 KEY_TYPE const* keys,
                                 VALUE_TYPE const* values,
                                 SIZE_TYPE row_num,
                                 unsigned long long* n_out,
-                                unsigned long long* sum_out)
+                                unsigned long long* sum_out,
+                                int32_t const* list = nullptr)
 {
   unsigned long long cnt = 0, sum = 0;
-  for (SIZE_TYPE row = blockIdx.x; row < row_num; row += gridDim.x) {
+  for (SIZE_TYPE i = blockIdx.x; i < row_num; i += gridDim.x) {
+    auto const row = (list == nullptr) ? i : static_cast<SIZE_TYPE>(list[i]);
     auto const beg = row_offset[row];
     auto const end = row_offset[row + 1];
     for (auto i = beg + threadIdx.x; i < end; i += blockDim.x) {
@@ -138,6 +145,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const base  = graph_src::edges(source);
   auto const* name = graph_src::label(source);
 
@@ -153,7 +162,18 @@ int main(int argc, char** argv)
   cudaDeviceSynchronize();
 
   auto const pcts    = scanning::parse_pcts(args.pcts);
-  auto const slices  = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices  = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
+
+  // THE QUERY HALF OF THE BATCH, off unless --scan_ratio asks for it; see
+  // scan_sample.h.
+  scanning::reject_verify_with_sampling(args.verify, args.scan_ratio);
+  scanning::Sampler sampler(args.scan_ratio, static_cast<uint64_t>(args.scan_seed),
+                            base.num_vertices);
+  scanning::DegreeTable degs;
+  if (sampler.on()) {
+    degs.init(base.num_vertices);
+    degs.add(base.d_srcs, base.num_edges);
+  }
 
   // Every edge handed to the structure, so the scan can be checked against the
   // input and not only against a count. Only under --verify, since it is a
@@ -186,6 +206,47 @@ int main(int argc, char** argv)
       thrust::transform(thrust::device,
                         win.d_srcs, win.d_srcs + n_win, win.d_dsts,
                         given.begin() + at, scanning::pack_t{});
+    }
+
+    // THE MIXED BATCH. The row walk alone, over the drawn sample, with no
+    // materialising pass; see scan_report.h for why that mode has no scan_ms.
+    // A PMA has no index to rebuild and this path allocates no output, so
+    // index_ms is 0 here rather than the output allocation it is below.
+    if (sampler.on()) {
+      degs.add(win.d_srcs, n_win);
+      int64_t k         = 0;
+      auto const* d_smp = sampler.draw(scanning::scan_ops(n_win, args.scan_ratio), sl.w, &k);
+
+      thrust::device_vector<unsigned long long> s_acc(2, 0ULL);
+      auto* d_sacc      = thrust::raw_pointer_cast(s_acc.data());
+      auto const* s_ro  = thrust::raw_pointer_cast(gpma.row_offset.data());
+      auto const* s_k   = thrust::raw_pointer_cast(gpma.keys.data());
+      auto const* s_v   = thrust::raw_pointer_cast(gpma.values.data());
+      auto const s_rows = static_cast<SIZE_TYPE>(k);
+
+      row_walk_kernel<<<65535, 32>>>(s_ro, s_k, s_v, s_rows, d_sacc, d_sacc + 1, d_smp);
+      cudaDeviceSynchronize();
+
+      s_acc[0] = 0; s_acc[1] = 0;
+      auto const sk0 = std::chrono::steady_clock::now();
+      row_walk_kernel<<<65535, 32>>>(s_ro, s_k, s_v, s_rows, d_sacc, d_sacc + 1, d_smp);
+      cudaDeviceSynchronize();
+      auto const sk1 = std::chrono::steady_clock::now();
+
+      char s_note[96];
+      std::snprintf(s_note, sizeof(s_note), "dynamic; slots=%lld; balancer in kernel",
+                    static_cast<long long>(gpma.get_size()));
+
+      scanning::emit(scanning::Scan{
+        "GPMA", name, sl.pct, sl.w, sl.n_windows,
+        base.num_vertices, base.num_edges, n_win, cum,
+        std::chrono::duration<double, std::milli>(w1 - w0).count(),
+        0.0, -1.0,
+        static_cast<int64_t>(s_acc[0]), degs.sum_over(d_smp, k),
+        scanning::device_used_bytes() - before_build, -1, s_note,
+        std::chrono::duration<double, std::milli>(sk1 - sk0).count(),
+        args.scan_ratio, k});
+      continue;
     }
 
     // INDEX. No balancer, but the output cannot be allocated until the slot

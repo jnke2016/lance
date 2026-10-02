@@ -77,14 +77,16 @@ inline std::vector<double> parse_pcts(char const* s)
 inline std::vector<Slice> plan(std::vector<double> const& pcts,
                                int windows_per_stage,
                                double hot,
-                               graph_src::Source* src)
+                               graph_src::Source* src,
+                               char const* order = "uniform")
 {
   std::vector<Slice> out;
   if (windows_per_stage < 1) { windows_per_stage = 1; }
   if (pcts.empty()) { return out; }
 
   auto const pct = pcts.front();
-  auto const n   = graph_src::stream_init(src, pct / 100.0, windows_per_stage, hot);
+  auto const n   = graph_src::stream_init(
+    src, pct / 100.0, windows_per_stage, hot, graph_src::parse_stream_order(order));
 
   for (int w = 0; w < n; ++w) {
     out.push_back(Slice{pct, w, n, graph_src::stream_window(src, w).num_edges});

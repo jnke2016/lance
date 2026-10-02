@@ -224,11 +224,34 @@ namespace faimGraphGeneral
 										vertex_t* adjacency,
 										vertex_t* offset,
 										int page_size,
-										bool store = true)
+										bool store = true,
+										const vertex_t* vertex_list = nullptr,
+										int vertex_list_size = 0)
 	{
 		int tid = threadIdx.x + blockIdx.x*blockDim.x;
-		if (tid >= memory_manager->next_free_vertex_index)
-			return;
+		// NOTE: MODIFIED FROM THE ORIGINAL. `vertex_list`, when it is given,
+		// names the vertices this launch should answer for, so the kernel walks
+		// a drawn sample instead of every vertex. The mixed update/query
+		// workload of PVLDB 18(3):599-612 section 5.2.5 scans a number of
+		// sampled vertices set by the update/query ratio, and this is the only
+		// enumeration faimGraph exposes: it has no per-vertex query entry point
+		// and verifyGraphStructure wraps this same kernel. Passing nullptr,
+		// which is what every original call site does, leaves the whole-graph
+		// behaviour exactly as it was.
+		// ORIGINAL:
+		//   if (tid >= memory_manager->next_free_vertex_index)
+		//     return;
+		if (vertex_list == nullptr)
+		{
+			if (tid >= memory_manager->next_free_vertex_index)
+				return;
+		}
+		else
+		{
+			if (tid >= vertex_list_size)
+				return;
+			tid = vertex_list[tid];
+		}
 
 		VertexDataType* vertices = (VertexDataType*)memory;
 

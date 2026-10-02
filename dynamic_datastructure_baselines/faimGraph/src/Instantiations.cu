@@ -41,7 +41,7 @@ template bool faimGraph<VERTEXDATATYPE, VERTEXUPDATETYPE, EDGEDATATYPE, EDGEUPAT
  * the kernel itself, which needs the symbol to exist.
  */
 #define FAIMGRAPHTOCSR(VERTEXDATATYPE, EDGEDATATYPE) \
-template __global__ void faimGraphGeneral::d_faimGraphToCSR<VERTEXDATATYPE, EDGEDATATYPE>(MemoryManager* memory_manager, memory_t* memory, vertex_t* adjacency, vertex_t* offset, int page_size, bool store);
+template __global__ void faimGraphGeneral::d_faimGraphToCSR<VERTEXDATATYPE, EDGEDATATYPE>(MemoryManager* memory_manager, memory_t* memory, vertex_t* adjacency, vertex_t* offset, int page_size, bool store, const vertex_t* vertex_list, int vertex_list_size);
 
 #define FAIMGRAPHMEMMAN(VERTEXDATATYPE) \
 template size_t MemoryManager::numberEdgesInMemory<VERTEXDATATYPE>(vertex_t* d_neighbours_count, bool return_count); \

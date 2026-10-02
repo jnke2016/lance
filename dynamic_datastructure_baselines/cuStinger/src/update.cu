@@ -234,6 +234,7 @@ void BatchUpdate::sortDeviceBUD(const int blockdim)
 {
 	length_t batchsize = *(getHostBUD()->getBatchSize());
 	length_t nv = *(getHostBUD()->getNumVertices());
+
 	printf("batchsize %d\n", batchsize);
 
 	dim3 numBlocks(1, 1);

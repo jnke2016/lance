@@ -367,11 +367,20 @@ if(BUILD_TESTS)
     ConfigureBaselineBench(MOLT_INSERTION_BENCH tests/benchmarks/molt_insert_bench.cu)
     ConfigureBaselineBench(MOLT_SCAN_BENCH tests/benchmarks/molt_scan_bench.cu)
     ConfigureBaselineBench(MOLT_LOOKUP_BENCH tests/benchmarks/molt_lookup_bench.cu)
+    ConfigureBaselineBench(MOLT_DELETION_BENCH tests/benchmarks/molt_deletion_bench.cu)
+    # NOTE: added for the sliding-window update study, which fuses the
+    # insertion and the expiry into one slide. It is a separate target from
+    # the deletion one because the protocol is not the same experiment: the
+    # live edge count is held constant instead of growing.
+    ConfigureBaselineBench(MOLT_UPDATE_BENCH tests/benchmarks/molt_update_bench.cu)
     ConfigureBaselineBench(MOLT_PAGERANK_BENCH tests/benchmarks/molt_pagerank_bench.cu)
     ConfigureBaselineBench(MOLT_TC_BENCH tests/benchmarks/molt_tc_bench.cu)
 
     # Diagnostic: reports which vertices an insertion batch actually touches.
     ConfigureBaselineBench(BATCH_PROFILE tests/benchmarks/batch_profile.cu)
+
+    # Diagnostic: what one vertex starts with and ends with after the batch.
+    ConfigureBaselineBench(HUB_PROFILE tests/benchmarks/hub_profile.cu)
 
     # The six external baselines keep their own sources and their own headers;
     # only their graph loading is redirected through ipdps_graph_source, exactly
@@ -555,11 +564,37 @@ if(BUILD_TESTS)
                     PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
             endif()
         endif()
+        set(_del "tests/benchmarks/${_bl}_deletion_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_del}")
+            ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_DELETION_BENCH ${_del})
+            if(IPDPS_ARCH_${_bl})
+                set_target_properties(${_BL}_DELETION_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
+            endif()
+        endif()
+        # NOTE: added for the sliding-window update study. Same guard as the
+        # others, so a baseline without the source produces no target.
+        set(_upd "tests/benchmarks/${_bl}_update_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_upd}")
+            ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_UPDATE_BENCH ${_upd})
+            if(IPDPS_ARCH_${_bl})
+                set_target_properties(${_BL}_UPDATE_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
+            endif()
+        endif()
         set(_pr "tests/benchmarks/${_bl}_pagerank_bench.cu")
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_pr}")
             ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_PAGERANK_BENCH ${_pr})
             if(IPDPS_ARCH_${_bl})
                 set_target_properties(${_BL}_PAGERANK_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
+            endif()
+        endif()
+        set(_tc "tests/benchmarks/${_bl}_tc_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_tc}")
+            ConfigureBaselineExperiment(${_bl} ${_BL} ${_BL}_TC_BENCH ${_tc})
+            if(IPDPS_ARCH_${_bl})
+                set_target_properties(${_BL}_TC_BENCH
                     PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_${_bl}}")
             endif()
         endif()
@@ -594,6 +629,26 @@ if(BUILD_TESTS)
         target_sources(CUSTINGER_PAGERANK_BENCH PRIVATE
             "${IPDPS_BASELINE_ROOT}/cuStingerAlg/src/load_balance.cu")
         target_include_directories(CUSTINGER_PAGERANK_BENCH BEFORE PRIVATE
+            "${IPDPS_BASELINE_ROOT}/gunrock/externals/moderngpu/src/moderngpu"
+            "${IPDPS_BASELINE_ROOT}/cuStingerAlg/include")
+    endif()
+
+    # The cuStinger TRIANGLE COUNT target, from the same second repository and
+    # for the same reason, but it needs a different piece of it.
+    #
+    # static_triangle_counting/cct.cu is what comes from cuStingerAlg here, and
+    # load_balance.cu is deliberately NOT: the triangle count reaches straight
+    # into the adjacency rather than going through a balanced operator, so the
+    # PageRank target's extra source is dead weight for this one. The include
+    # setup is identical and identical for the identical reason -- BEFORE, so
+    # Gunrock's patched moderngpu shadows cuStinger's copy, whose __shfl_down
+    # was removed in CUDA 9. See custinger_tc_bench.cu, which also says why the
+    # STATIC count is the one wired up and not the streaming one that
+    # src/streaming_triangle_counting/ also offers.
+    if(TARGET CUSTINGER_TC_BENCH)
+        target_sources(CUSTINGER_TC_BENCH PRIVATE
+            "${IPDPS_BASELINE_ROOT}/cuStingerAlg/src/static_triangle_counting/cct.cu")
+        target_include_directories(CUSTINGER_TC_BENCH BEFORE PRIVATE
             "${IPDPS_BASELINE_ROOT}/gunrock/externals/moderngpu/src/moderngpu"
             "${IPDPS_BASELINE_ROOT}/cuStingerAlg/include")
     endif()
@@ -690,6 +745,33 @@ if(BUILD_TESTS)
                                         GUNROCK_BIGPOOL_LOOKUP_BENCH ${_glk})
             if(IPDPS_ARCH_gunrock)
                 set_target_properties(GUNROCK_BIGPOOL_LOOKUP_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
+            endif()
+        endif()
+
+        # And the same for the deletion study, which inserts the same windows
+        # and then removes a window's worth per step, so it reaches the same
+        # peak occupancy the lookup study does.
+        set(_gdel "tests/benchmarks/gunrock_deletion_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_gdel}")
+            ConfigureBaselineExperiment(gunrock_bigpool GUNROCK_BIGPOOL
+                                        GUNROCK_BIGPOOL_DELETION_BENCH ${_gdel})
+            if(IPDPS_ARCH_gunrock)
+                set_target_properties(GUNROCK_BIGPOOL_DELETION_BENCH
+                    PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
+            endif()
+        endif()
+
+        # NOTE: and the same for the update study. It expires a window's worth
+        # before admitting one, so its peak occupancy is below the deletion
+        # study's, but the batch it hands SlabHash is the same size and the
+        # small pool is what fails on the batch rather than on the total.
+        set(_gupd "tests/benchmarks/gunrock_update_bench.cu")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_gupd}")
+            ConfigureBaselineExperiment(gunrock_bigpool GUNROCK_BIGPOOL
+                                        GUNROCK_BIGPOOL_UPDATE_BENCH ${_gupd})
+            if(IPDPS_ARCH_gunrock)
+                set_target_properties(GUNROCK_BIGPOOL_UPDATE_BENCH
                     PROPERTIES CUDA_ARCHITECTURES "${IPDPS_ARCH_gunrock}")
             endif()
         endif()

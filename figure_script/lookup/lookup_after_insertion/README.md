@@ -18,11 +18,14 @@ lookup is documented here.
 cd figure_script/lookup/lookup_after_insertion
 export LANCE_CONTAINER=<your container>
 ./run_lookup.sh                          # scales 24 and 25, the full grid
+./run_lookup.sh --figure 4               # the figure this directory produces
 ./run_lookup.sh --scales 24
 ./run_lookup.sh --pcts "0.1 1 10"
 ./run_lookup.sh --mixes hits --draws edge
 ./run_lookup.sh --only MOLT
 ./run_lookup.sh --queries 262144
+./run_lookup.sh --history slide          # probe a churned structure
+./run_lookup.sh --figure 4 --scales 24   # the figure, narrowed to one scale
 ./run_lookup.sh --graphs ../../../real-world-datasets   # R-MAT, then every file
 ./run_lookup.sh --graphs DIR --scales ""                # the datasets only
 ```
@@ -40,6 +43,141 @@ second-seed batch carries; see the scan study's README and `graph_source.h`
 for why the batch is generated rather than withheld. Query sets are unaffected
 by the choice of graph, since both the hit and the miss draw are taken from
 whatever the structure actually holds.
+
+---
+
+## Paper figures produced here
+
+### Figure 4. Edge existence check on a mutated structure, under I1 and I2
+
+**Measures** the time to answer "is edge (u,v) present", per query, on a
+structure the pipeline has already churned. Plotted against the fraction of
+the base that has been turned over, which is the window index, so the x axis
+is history rather than size.
+
+**Flags** `./run_lookup.sh --figure 4`, which expands to scales 22 through 27,
+`--pcts 50`, `--windows 50`, `--mixes mixed`, `--froms base`,
+`--draws "edge vertex"`, `--history slide`, and both arrival models I1 and I2.
+The two models run one after the other, each getting all four device groups.
+
+**Plotted from** `ns_per_query` on the `LOOKUP` rows, against the window
+index, split by `draw`, with `live_E` read as the check that the size really
+did hold.
+
+**Relates to** the survey, PVLDB 18(3):599-612, Figures 8(a) and 8(b). Two
+things are taken from it. The query is the edge existence check, which is its
+Figure 8(a) and 8(b). And both of its draws are run: a pair drawn with equal
+probability over the vertex set is its uniform workload, which is
+`--draws vertex`, and a major drawn from the edge list is its skewed one,
+where a vertex is reached in proportion to its degree, which is `--draws
+edge`.
+
+**Ours** is that the probe runs against a structure that has been mutated.
+The survey states no such thing for its query experiments, and its update
+experiments have no expiry at all. `--history slide` borrows the sliding
+window from the GPMA paper, PVLDB 11(1):107-120, and uses it only to build
+the state: every window expires a window's worth of the base before admitting
+its arrivals, so over fifty windows at `--pcts 50` the base is turned over by
+half in fifty equal steps of 1% while the live edge count never leaves the
+base size. The last probe therefore sees a graph the same size as the first
+that shares half its edges with it. Also ours is the 50/50 construction of the
+query set, which the survey does not specify, and the two named arrival
+models.
+
+#### Why the query set is base and mixed rather than anything else
+
+The answer to a query must not move with the x axis, or the figure measures
+two things at once. That rules out both of the obvious alternatives.
+
+A **batch** hit has an arrival ramp. At window 0 only a fiftieth of the batch
+exists, so a batch-hit set answers mostly absent early and mostly present
+late, and the hit fraction would ride the same axis as the history.
+
+A **complete turnover** has no hit pool at all. At `--pcts 100` the expiry
+plan takes every base edge, so no pair drawn from the base is present at every
+window and a base hit cannot exist. Raising `--windows` does not rescue it:
+the plan's total is the stream's total however it is cut. `query_init` says so
+and exits rather than drawing from an empty set, and only when a base hit was
+actually asked for, so `--froms batch` and `--mixes misses` keep working at a
+complete turnover.
+
+What is left with a constant answer at every window is a base hit, which is
+present throughout because the plan never takes it, and a miss, which is
+absent from the base and the whole batch and so absent throughout. `--pcts 50`
+with `--froms base` and `--mixes mixed` is both of those in one set, half
+each, and it leaves half the base unexpired as the pool the hit half is drawn
+from.
+
+#### The slide, and why two of the seven report it as one number
+
+`update_ms` is the whole slide on every row. `insert_ms` and `delete_ms` are
+its two halves where the system has two entry points, and `-1` where it has
+one, with `fused` saying which case a row is. That is the same contract
+`update_report.h` uses, so a row here and a row there can be read field for
+field.
+
+Only GPMA and LPMA fuse, and not by choice of ours. A PMA has no delete
+function: deletion is an update whose value is the empty value, so arrivals
+and expirations go into one key array, 1 beside the first half and the empty
+value beside the second, and one call carries both. Nothing inside that call
+separates them, so reporting an `insert_ms` for a PMA here would mean
+inventing one. The other five have two entry points, so a slide costs two
+passes and `update_ms` is their sum.
+
+That asymmetry is a result about the designs rather than a limitation of this
+harness, and it is the paper's own point about this one: "in the sliding
+window models where the numbers of insertions and deletions are often equal,
+the lazy deletions can be performed via marking the location as deleted
+without triggering the density maintenance and recycling for new insertions".
+Expire-then-admit, which the other five do, is the best a two-call API can
+manage.
+
+#### A free cross-check against Figure 2
+
+`update_ms` on these rows comes from the identical protocol as
+`../../update/update_sliding_window`, so at the same graph, the same `--pcts`
+and the same `--windows` the two runners have to agree. They do not share a
+cell as the presets stand, since Figure 2 runs `--pcts 100` at 5000, 500 and
+50 windows; `./run_update.sh --pcts 50 --windows 50` creates one. A
+disagreement there means one of the two runners is wrong.
+
+#### Why the history matters, and why it needs a constant size
+
+Everything a point query pays for in these seven designs is made by mutation:
+probe depth and tombstones in the hashes, extra levels in LANCE, page chains
+in faimGraph, reallocated blocks in Hornet, segment occupancy in the two
+PMAs. Under the default, `--history insert`, the graph only grows, so a later
+probe is both bigger and more churned and the two cannot be told apart. Under
+`--history slide` the size is pinned, so the only thing left on the x axis is
+what the structure has been through.
+
+`live_E` on every row is the planned count, base plus arrivals so far minus
+expirations so far. It is there to say what size the probe ran against. Each
+baseline's own count of what it really removed, and a re-probe of every
+expired edge, belong to the update study, `../../update/update_sliding_window`,
+and are not repeated here.
+
+#### Two things the protocol has to get right
+
+A base hit is recorded as present at **every** window, which holds while
+nothing is deleted and fails the moment an expiry runs. So the hit cells are
+drawn only from the base edges the expiry plan never takes. The exclusion is
+exact rather than a rejection loop, because `delete_init` records the base
+positions it will take and `query_init` runs after it; see `graph_source.h`.
+
+The arrivals cannot outnumber the base, because the expiry plan indexes its
+permutation modulo the base size and a longer stream would expire the same
+edge twice, dropping the live count instead of holding it. `--pcts 100` is the
+largest this protocol admits, and each bench checks the stream against the
+base size under `slide` and exits with both counts rather than producing rows
+whose `live_E` quietly falls.
+
+Two flags of the query set were reachable by the benches and never passed by
+this runner, so every row measured before 2026-10-01 carries their defaults:
+`--lookup_from`, whose default is `both`, and `--stream_shape` and
+`--batch_gamma`, which the arrival models need. All three are passed now, at
+their old defaults unless a figure or a flag changes them, and each is marked
+with a `NOTE` in `run_lookup.sh` beside the line it replaced.
 
 ---
 

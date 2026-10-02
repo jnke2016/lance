@@ -12,6 +12,14 @@
 #   ./run_insertion.sh                       # s22..s27, 0.1% .. 80%
 #   ./run_insertion.sh --scales "22 25"
 #   ./run_insertion.sh --pcts "1 10"
+#   ./run_insertion.sh --figure 1            # Figure 1, both arrival models
+#   ./run_insertion.sh --figure 1 --arrivals I2
+#   ./run_insertion.sh --figure 1 --scales 22 --edge_factor 32
+#   ./run_insertion.sh --figure 1 --graphs <datasets dir>
+#
+# A figure owns its arrival model and nothing else. --scales, --pcts,
+# --edge_factor and --graphs stay overridable under --figure; the four arrival
+# flags are refused with it, since the model is I1 or I2 and never a mix.
 #
 set -uo pipefail
 
@@ -160,13 +168,118 @@ LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_po
 # growth, where reserved space runs out and blocks are reallocated and copied
 # again and again. STREAM_HOT bends the timestamp distribution; 0 gives
 # near-equal windows, higher values give hot and quiet periods.
+#
+# STREAM_ORDER says WHOSE edges land together, which STREAM_HOT does not
+# touch. "uniform" gives every edge its own independent timestamp, so a
+# window is a uniformly random subset of the batch and consecutive edges
+# share almost no endpoints. "bursty" wakes a VERTEX at a random time and
+# lets it deliver its edges then, so an edge arrives when its earlier
+# endpoint wakes and a hub hands over its whole neighbourhood inside one
+# window. The second is the shape a real feed has and the first is the shape
+# every one of these systems has been measured on.
+#
+# Neither knob is visible in a time, so every STREAM row carries its own
+# window: window_pct with period=hot|quiet for STREAM_HOT, and
+# edges_per_src with top_src_share for STREAM_ORDER, the latter sitting just
+# above 1 under uniform and rising with hub degree under bursty. The columns
+# are emitted for both orders, so the two runs are compared on the same
+# evidence instead of on the flag that was passed.
 STREAM_WINDOWS=0
 STREAM_HOT=0
+STREAM_ORDER=uniform
 
+# NOTE 2026-10-01: added. --stream_shape was parsed by the benches and
+# measured on every STREAM row, but this script never passed it, so a run
+# asking for the alternating hot/quiet cycle silently got the monotone decay
+# instead and I2 was unreachable from here. run_scan.sh already had it.
+#
+# WHAT THE SHAPE IS, as opposed to how deep the hot periods are. STREAM_HOT
+# sets the amplitude; this sets whether the hot windows alternate with quiet
+# ones or whether one large window is followed by monotone decay. monotone is
+# the original behaviour and stays the default, so a sweep that does not ask
+# for it reproduces what is already in results/.
+STREAM_SHAPE=monotone
+
+# WHICH EDGES ARE IN THE BATCH AT ALL, which neither knob above touches.
+# Both batch draws give a vertex new edges in proportion to the edges it
+# already holds, and a real burst is not spread over the whole degree
+# distribution: a few vertices take almost all of it. BATCH_GAMMA leans the
+# selection on hubs by weighting it with base out-degree to the power
+# gamma - 1, so 1 is the draw every measurement so far used and higher
+# concentrates the batch. Continuous, with no jump at 1, and it applies to
+# R-MAT and to the real-world files alike. See the README.
+#
+# The concentrated case for this paper is 1.5, which puts 79% of the batch on
+# the top 1% of vertices against 47% at 1. Left at 1 by default so a plain
+# sweep still reproduces what is already in results/.
+BATCH_GAMMA=1
+
+# NOTE 2026-10-01: added. A figure in the paper is a named set of cells, and
+# writing those cells out by hand every time is how a figure ends up plotted
+# from flags that are not the ones its caption claims. --figure names the set
+# instead, so `--figure 1` IS Figure 1 and a log records which figure it
+# belongs to. See z_tmp for the figure list.
+#
+# THE TWO ARRIVAL MODELS, and there is no third. A figure that grows a
+# structure uses one or both, and each is four flags that only make sense
+# together, so they are named once here rather than repeated per figure.
+FIGURE=""
+ARRIVALS=""   # empty means "use whatever the individual stream flags say"
+
+apply_arrival() {
+  case "$1" in
+    I1) STREAM_ORDER=uniform; STREAM_SHAPE=monotone;    STREAM_HOT=0; BATCH_GAMMA=1 ;;
+    I2) STREAM_ORDER=bursty;  STREAM_SHAPE=alternating; STREAM_HOT=3; BATCH_GAMMA=1.5 ;;
+    *)  echo "unknown arrival model: $1" >&2; exit 2 ;;
+  esac
+}
+
+# Figure 1 is insertion alone under both arrival models: the base is built,
+# the batch arrives in ten windows, and nothing is removed or queried.
+apply_figure() {
+  case "$1" in
+    1)
+      SCALES="22 23 24 25 26 27"
+      PCTS="0.1 1 10 20 40 80"
+      STREAM_WINDOWS=10
+      ARRIVALS="I1 I2"
+      ;;
+    *) echo "unknown figure: $1; this script serves Figure 1 only" >&2; exit 2 ;;
+  esac
+}
+
+# A FIRST PASS, so that a flag written after --figure still overrides the
+# preset. --scales, --pcts, --edge_factor and --graphs are what anyone narrows
+# or redirects, and a preset that clobbered them would make the narrowing
+# silently ineffective.
+#
+# WHAT A NAMED MODEL OWNS AND WHAT IT DOES NOT. The four arrival flags ARE the
+# arrival model, and I1 and I2 are the only two there are. Overriding one of
+# them alongside --figure or --arrivals would produce a third configuration,
+# so it is refused rather than resolved: the loop at the bottom writes the
+# model's values after parsing, which would have made the override silently
+# ineffective. Which graph the model runs on is a different question and stays
+# open. The refusal itself is below the parse loop; this pass only records
+# that one of the four was written on the command line at all.
+for _i in $(seq 1 $#); do
+  case "$(eval echo "\${$_i}")" in
+    --figure)
+      _j=$((_i + 1))
+      FIGURE="$(eval echo "\${$_j}")"
+      apply_figure "${FIGURE}"
+      ;;
+    --stream_order|--stream_shape|--stream_hot|--batch_gamma)
+      _saw_arrival_flag="$(eval echo "\${$_i}")"
+      ;;
+  esac
+done
 while [ $# -gt 0 ]; do
   case "$1" in
     --scales) SCALES="$2"; shift 2 ;;
     --pcts)   PCTS="$2"; shift 2 ;;
+    # NOTE 2026-10-01: added. The edge factor was a fixed 16 with no way to
+    # pass it, so a figure could be narrowed by scale but not by density.
+    --edge_factor) EDGE_FACTOR="$2"; shift 2 ;;
     --graphs) GRAPH_DIR="$2"; shift 2 ;;
     --device) DEVICE="$2"; shift 2 ;;
     --cap)    CAP="$2"; shift 2 ;;
@@ -179,11 +292,33 @@ while [ $# -gt 0 ]; do
     --repeats)            REPEATS="$2"; shift 2 ;;
     --stream_windows)     STREAM_WINDOWS="$2"; shift 2 ;;
     --stream_hot)         STREAM_HOT="$2"; shift 2 ;;
+    --stream_order)       STREAM_ORDER="$2"; shift 2 ;;
+    --stream_shape)       STREAM_SHAPE="$2"; shift 2 ;;
+    # Consumed in the first pass above; accepted here so it is not an error.
+    --figure)             FIGURE="$2"; shift 2 ;;
+    # Overrides the figure's own list, so one cell of a figure can be rerun.
+    --arrivals)           ARRIVALS="$2"; shift 2 ;;
+    --batch_gamma)        BATCH_GAMMA="$2"; shift 2 ;;
     --repeats_faimgraph)  REPEATS_FAIMGRAPH="$2"; shift 2 ;;
     --repeats_custinger)  REPEATS_CUSTINGER="$2"; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
+
+# THE GUARD KEYS ON ARRIVALS AND NOT ON FIGURE, because ARRIVALS is what makes
+# a named model own the four flags: apply_arrival writes their values at the
+# bottom of this script for every entry in the list, whether the list came
+# from --figure or straight from --arrivals. Keyed on FIGURE it let
+# `--arrivals I2 --batch_gamma 2` through and then discarded the 2.
+# It has to sit after the parse loop, since --arrivals is read there, while
+# the detection above has to sit before it, since a flag that was passed and
+# a flag that was defaulted are indistinguishable afterwards.
+if [ -n "${ARRIVALS}" ] && [ -n "${_saw_arrival_flag:-}" ]; then
+  echo "${_saw_arrival_flag} cannot be combined with a named arrival model:" >&2
+  echo "the model is I1 or I2 and not a mix of the two. Drop ${_saw_arrival_flag}," >&2
+  echo "or drop --figure and --arrivals and set all four flags yourself." >&2
+  exit 2
+fi
 
 # WHICH BASELINE RUNS AT WHICH SCALE, and why the list is not uniform.
 #
@@ -279,29 +414,40 @@ skip_cell() {
 }
 
 mkdir -p "${HERE}/logs" "${HERE}/results" "${HERE}/figures"
-LOG="${HERE}/logs/sweep_$(date +%Y%m%d_%H%M%S).log"
+STAMP="$(date +%Y%m%d_%H%M%S)"
 
-{
-  echo "# $(date -Is)  container=${CONTAINER}  env=${CONDA_ENV}  device=${DEVICE}  cap=${CAP}s/${CAP_FAIMGRAPH}s(fg)  repeats=${REPEATS}/${REPEATS_CUSTINGER}(cust)/${REPEATS_FAIMGRAPH}(fg)  stream_windows=${STREAM_WINDOWS} stream_hot=${STREAM_HOT}  baselines=${ONLY:-all}"
-  docker exec "${CONTAINER}" bash -lc \
-    "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader -i ${DEVICE}"
-} >> "${LOG}" 2>&1
+# NOTE 2026-10-01: the log name and its header moved below, into the arrival
+# loop, so each arrival model writes its own file. Two models in one log would
+# put two different cells under the same `----- BASELINE sNN pct=P` marker and
+# nothing downstream could tell them apart. ORIGINAL:
+#   LOG="${HERE}/logs/sweep_$(date +%Y%m%d_%H%M%S).log"
+#   { echo "# $(date -Is) container=... stream_order=${STREAM_ORDER} ..."
+#     docker exec "${CONTAINER}" bash -lc \
+#       "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader -i ${DEVICE}"
+#   } >> "${LOG}" 2>&1
 
 run_case() {
   local bench="$1"; shift
   local cap="${CAP}"
   [ "${bench}" = "FAIMGRAPH" ] && cap="${CAP_FAIMGRAPH}"
   local stream=""
+  # NOTE 2026-10-01: --stream_shape appended. ORIGINAL:
+  #   stream="--stream_windows ${STREAM_WINDOWS} --stream_hot ${STREAM_HOT} --stream_order ${STREAM_ORDER}"
   [ "${STREAM_WINDOWS}" -gt 0 ] && \
-    stream="--stream_windows ${STREAM_WINDOWS} --stream_hot ${STREAM_HOT}"
+    stream="--stream_windows ${STREAM_WINDOWS} --stream_hot ${STREAM_HOT} --stream_order ${STREAM_ORDER} --stream_shape ${STREAM_SHAPE}"
   docker exec -e CUDA_VISIBLE_DEVICES="${DEVICE}" "${CONTAINER}" bash -lc "
     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
     cd ${BUILD}
     export LD_PRELOAD=\$PWD/libcugraph.so ${EXTRA_ENV:-}
-    timeout ${cap} ./${bench}_INSERTION_BENCH $* ${stream}
+    timeout ${cap} ./${bench}_INSERTION_BENCH $* --batch_gamma ${BATCH_GAMMA} ${stream}
   " >> "${LOG}" 2>&1
   echo "rc_${bench}=$?" >> "${LOG}"
 }
+
+# NOTE 2026-10-01: the R-MAT ladder and the real-world pass are now the body
+# of this function rather than top-level code, so the arrival loop at the
+# bottom can run them once per model. Nothing inside is changed.
+sweep_one() {
 
 for s in ${SCALES}; do
   lf="$(gunrock_load_factor_for_scale "${s}")"
@@ -376,6 +522,28 @@ if [ -n "${GRAPH_DIR}" ]; then
   done
 fi
 
-echo "SWEEPDONE" >> "${LOG}"
-echo "log: ${LOG}"
+}   # sweep_one
+
+# ONE SWEEP PER ARRIVAL MODEL, each into its own log. With no --figure and no
+# --arrivals the list is a single unnamed entry, which runs exactly once with
+# whatever the stream flags say and names the log the way it always was.
+for _arr in ${ARRIVALS:-_}; do
+  if [ "${_arr}" = "_" ]; then
+    LOG="${HERE}/logs/sweep_${STAMP}.log"
+  else
+    apply_arrival "${_arr}"
+    LOG="${HERE}/logs/sweep_figure${FIGURE:-x}_${_arr}_${STAMP}.log"
+  fi
+
+  {
+    echo "# $(date -Is)  container=${CONTAINER}  env=${CONDA_ENV}  device=${DEVICE}  cap=${CAP}s/${CAP_FAIMGRAPH}s(fg)  repeats=${REPEATS}/${REPEATS_CUSTINGER}(cust)/${REPEATS_FAIMGRAPH}(fg)  figure=${FIGURE:-none} arrival=${_arr}  stream_windows=${STREAM_WINDOWS} stream_hot=${STREAM_HOT} stream_order=${STREAM_ORDER} stream_shape=${STREAM_SHAPE} batch_gamma=${BATCH_GAMMA}  baselines=${ONLY:-all}"
+    docker exec "${CONTAINER}" bash -lc \
+      "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader -i ${DEVICE}"
+  } >> "${LOG}" 2>&1
+
+  sweep_one
+
+  echo "SWEEPDONE" >> "${LOG}"
+  echo "log: ${LOG}"
+done
 python3 "${HERE}/collect.py" "${HERE}"

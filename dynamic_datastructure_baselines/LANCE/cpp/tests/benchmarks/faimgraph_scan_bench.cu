@@ -21,6 +21,7 @@
 
 #include "benchmarks/bench_args.h"
 #include "benchmarks/scan_report.h"
+#include "benchmarks/scan_sample.h"
 #include "benchmarks/scan_stages.h"
 #include "benchmarks/scan_verify.h"
 #include "utilities/graph_source.h"
@@ -42,7 +43,9 @@ __global__ void d_faimGraphToCSR(MemoryManager* memory_manager,
                                  vertex_t* adjacency,
                                  vertex_t* offset,
                                  int page_size,
-                                 bool store);
+                                 bool store,
+                                 const vertex_t* vertex_list,
+                                 int vertex_list_size);
 }  // namespace faimGraphGeneral
 
 #include <chrono>
@@ -52,6 +55,26 @@ __global__ void d_faimGraphToCSR(MemoryManager* memory_manager,
 #include <vector>
 
 namespace {
+
+// HOW MANY NEIGHBOURS A SAMPLED WALK READ. d_faimGraphToCSR bounds each
+// vertex's page chase by `number_neighbours` out of the vertex record, which
+// is the same quantity the offsets were prefix-summed from, so the span of a
+// vertex in `offset` IS the number of destinations its thread visited. There
+// is no counter to read instead: the kernel's only output is the adjacency it
+// writes, and a mixed batch runs it with `store` false.
+__global__ void sampled_span_kernel(vertex_t const* offset,
+                                    int32_t const* sample,
+                                    int64_t n,
+                                    unsigned long long* out)
+{
+  unsigned long long acc = 0;
+  auto const step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    auto const v = sample[i];
+    acc += static_cast<unsigned long long>(offset[v + 1] - offset[v]);
+  }
+  atomicAdd(out, acc);
+}
 
 __global__ void interleave_kernel(int32_t const* srcs,
                                   int32_t const* dsts,
@@ -109,6 +132,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const csr   = graph_src::device_csr(source);
   auto const* name = graph_src::label(source);
 
@@ -138,7 +163,7 @@ int main(int argc, char** argv)
   cudaDeviceSynchronize();
 
   auto const pcts   = scanning::parse_pcts(args.pcts);
-  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
 
   // The kernel's output and its offsets, allocated once. Sized to the base
   // plus every window, so no reallocation can land inside a measurement.
@@ -155,6 +180,20 @@ int main(int argc, char** argv)
                                 static_cast<size_t>(V) + 1,
                                 thrust::device_pointer_cast(csr.indices),
                                 static_cast<size_t>(E));
+  }
+
+  // THE QUERY HALF OF THE BATCH, off unless --scan_ratio asks for it; see
+  // scan_sample.h. The base is a device CSR here, so the degrees come from
+  // its offsets rather than from a histogram over the edge list.
+  scanning::reject_verify_with_sampling(args.verify, args.scan_ratio);
+  scanning::Sampler sampler(args.scan_ratio, static_cast<uint64_t>(args.scan_seed),
+                            static_cast<int64_t>(V));
+  scanning::DegreeTable degs;
+  unsigned long long* d_span = nullptr;
+  if (sampler.on()) {
+    degs.init(static_cast<int64_t>(V));
+    degs.seed_from_offsets(csr.offsets);
+    cudaMalloc(&d_span, sizeof(unsigned long long));
   }
 
   vertex_t* d_mem_req   = nullptr;
@@ -214,15 +253,31 @@ int main(int argc, char** argv)
     // into a device buffer allocated once outside this loop. No host transfer
     // is involved. Run twice, differing only in whether the neighbours are
     // written, so the walk and the materialisation are separable.
-    auto const grid = (n_v / KERNEL_LAUNCH_BLOCK_SIZE) + 1;
-    auto const walk = [&](bool store) {
+    // In a mixed batch the page walk covers the drawn sample instead of every
+    // vertex, and the materialising pass does not run at all; see
+    // scan_report.h for why that mode reports no scan_ms.
+    int64_t k            = 0;
+    int32_t const* d_smp = nullptr;
+    if (sampler.on()) {
+      degs.add(win.d_srcs, n_win);
+      d_smp = sampler.draw(scanning::scan_ops(n_win, args.scan_ratio), sl.w, &k);
+    }
+    auto const n_walk = sampler.on() ? static_cast<vertex_t>(k) : n_v;
+    auto const grid   = (n_walk / KERNEL_LAUNCH_BLOCK_SIZE) + 1;
+    auto const walk   = [&](bool store) {
       faimGraphGeneral::d_faimGraphToCSR<VertexData, EdgeData>
         <<<grid, KERNEL_LAUNCH_BLOCK_SIZE>>>((MemoryManager*)fg->memory_manager->d_memory,
                                              fg->memory_manager->d_data,
                                              d_adjacency,
                                              d_offset,
                                              fg->memory_manager->page_size,
-                                             store);
+                                             store,
+                                             // faimGraph's vertex_t is uint32_t and the sampler
+                                             // hands out int32_t, as the other six benches want.
+                                             // Every id is a vertex index, so it is non-negative
+                                             // and the bit pattern is the same either way.
+                                             reinterpret_cast<vertex_t const*>(d_smp),
+                                             static_cast<int>(k));
       cudaDeviceSynchronize();
     };
     walk(false);
@@ -231,9 +286,22 @@ int main(int argc, char** argv)
     walk(false);
     auto const k1 = std::chrono::steady_clock::now();
 
-    auto const s0 = std::chrono::steady_clock::now();
-    walk(true);
-    auto const s1 = std::chrono::steady_clock::now();
+    double mat_ms = -1.0;
+    if (!sampler.on()) {
+      auto const s0 = std::chrono::steady_clock::now();
+      walk(true);
+      auto const s1 = std::chrono::steady_clock::now();
+      mat_ms        = std::chrono::duration<double, std::milli>(s1 - s0).count();
+    }
+
+    auto sampled_scanned = int64_t{0};
+    if (sampler.on() && k > 0) {
+      cudaMemset(d_span, 0, sizeof(unsigned long long));
+      sampled_span_kernel<<<4096, 256>>>(d_offset, d_smp, k, d_span);
+      unsigned long long h_span = 0;
+      cudaMemcpy(&h_span, d_span, sizeof(h_span), cudaMemcpyDeviceToHost);
+      sampled_scanned = static_cast<int64_t>(h_span);
+    }
 
     // Untimed. The kernel filled d_adjacency at the offsets in d_offset, so
     // the owning vertex of each key comes from a search over those offsets.
@@ -251,15 +319,18 @@ int main(int argc, char** argv)
       static_cast<int64_t>(V), static_cast<int64_t>(E), n_win, cum,
       std::chrono::duration<double, std::milli>(w1 - w0).count(),
       std::chrono::duration<double, std::milli>(i1 - i0).count(),
-      std::chrono::duration<double, std::milli>(s1 - s0).count(),
-      scanned, static_cast<int64_t>(E) + cum,
+      mat_ms,
+      sampler.on() ? sampled_scanned : scanned,
+      sampler.on() ? degs.sum_over(d_smp, k) : static_cast<int64_t>(E) + cum,
       scanning::device_used_bytes() - before_build, verified, "dynamic; no balancer",
-      std::chrono::duration<double, std::milli>(k1 - k0).count()});
+      std::chrono::duration<double, std::milli>(k1 - k0).count(),
+      args.scan_ratio, sampler.on() ? k : int64_t{-1}});
 
     cudaFree(w_d);
   }
 
   cudaFree(d_mem_req); cudaFree(d_offset); cudaFree(d_adjacency);
+  if (d_span != nullptr) { cudaFree(d_span); }
 
   graph_src::destroy(source);
   return 0;

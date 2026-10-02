@@ -199,7 +199,7 @@ int main(int argc, char** argv)
 
   // THE LADDER, walked once on one structure; see scan_stages.h.
   auto const pcts   = scanning::parse_pcts(args.pcts);
-  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
 
   int64_t cum = 0;
   for (auto const& sl : slices) {

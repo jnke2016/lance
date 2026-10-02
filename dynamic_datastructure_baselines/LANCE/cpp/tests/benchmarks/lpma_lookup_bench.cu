@@ -145,6 +145,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const base  = graph_src::edges(source);
   auto const* name = graph_src::label(source);
 
@@ -168,7 +170,50 @@ int main(int argc, char** argv)
   cudaDeviceSynchronize();
 
   auto const pcts    = scanning::parse_pcts(args.pcts);
-  auto const slices  = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices  = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
+
+
+  // WHAT THE STRUCTURE HAS BEEN THROUGH BEFORE THE PROBE, which is the state
+  // a point query runs against and is not a property of the query.
+  // --lookup_history slide turns this pipeline into the sliding window of
+  // PVLDB 11(1):107-120: every window expires a slice of the base of its own
+  // size before admitting its arrivals, so the live edge count is the same at
+  // every probe and the only thing that separates the first probe from the
+  // last is what the structure has been through. Under the default, insert,
+  // nothing is expired and probe cost mixes size with history.
+  //
+  // IT HAS TO RUN BEFORE query_init, which draws its base hits from the base
+  // edges this plan never takes. A base hit is recorded as present at every
+  // window, and an expired one would make that answer false. See
+  // graph_source.h.
+  auto const slide = std::strcmp(args.lookup_history, "slide") == 0;
+  if (slide) {
+    // THE ARRIVALS CANNOT OUTNUMBER THE BASE. delete_init indexes its expiry
+    // permutation modulo the base size, so a stream larger than the graph
+    // would expire the same edge twice and the live count would fall instead
+    // of holding. --pcts 100 is the largest this protocol admits.
+    int64_t plan_E = 0;
+    for (auto const& sl : slices) { plan_E += sl.count; }
+    if (plan_E > base.num_edges) {
+      std::fprintf(stderr,
+                   "--lookup_history slide needs the stream to fit in the base: stream has %lld "
+                   "edges and the base has %lld; lower --pcts\n",
+                   static_cast<long long>(plan_E),
+                   static_cast<long long>(base.num_edges));
+      graph_src::destroy(source);
+      return 1;
+    }
+    auto const n_plan = graph_src::delete_init(
+      source, graph_src::DeleteFrom::base, graph_src::QueryMix::hits, 0, 20261001u);
+    if (n_plan < static_cast<int>(slices.size())) {
+      std::fprintf(stderr,
+                   "the expiry plan covers %d windows and the stream has %zu\n",
+                   n_plan,
+                   slices.size());
+      graph_src::destroy(source);
+      return 1;
+    }
+  }
 
   auto const mix  = (std::strcmp(args.lookup_mix, "hits") == 0)   ? graph_src::QueryMix::hits
                     : (std::strcmp(args.lookup_mix, "misses") == 0) ? graph_src::QueryMix::misses
@@ -176,14 +221,15 @@ int main(int argc, char** argv)
   auto const draw = (std::strcmp(args.lookup_draw, "vertex") == 0)
                       ? graph_src::QueryDraw::vertex_uniform
                       : graph_src::QueryDraw::edge_uniform;
-  auto const n_q = graph_src::query_init(source, mix, draw, args.queries, 20260929u);
+  auto const n_q = graph_src::query_init(
+    source, mix, draw, graph_src::parse_query_from(args.lookup_from), args.queries,
+    20260929u);
   if (n_q <= 0) {
     std::fprintf(stderr, "no queries generated\n");
     graph_src::destroy(source);
     return 1;
   }
   auto const q       = graph_src::queries(source);
-  auto const* h_want = graph_src::host_query_expected(source);
 
   // The queries in LPMA's own key form, packed once outside the timer.
   DEV_VEC_KEY q_keys(static_cast<size_t>(n_q));
@@ -200,35 +246,92 @@ int main(int argc, char** argv)
 
   std::vector<VALUE_TYPE> h_flag(static_cast<size_t>(n_q));
 
-  int64_t expect_found = 0;
-  for (int64_t i = 0; i < n_q; ++i) { expect_found += (h_want[i] != 0) ? 1 : 0; }
 
   char note[176];
   std::snprintf(note, sizeof(note),
-                "queries=%lld segment_length=%d tree_height=%d lpma_descent_plus_equality",
+                "queries=%lld segment_length=%d tree_height=%d lpma_descent_plus_equality "
+                "hot=%.2f order=%s",
                 static_cast<long long>(n_q),
                 static_cast<int>(rpma.segment_length),
-                static_cast<int>(rpma.tree_height));
+                static_cast<int>(rpma.tree_height),
+                args.stream_hot, args.stream_order);
 
   int64_t cum = 0;
+  // EXPIRATIONS SO FAR, from the plan rather than from each structure's own
+  // counter; see the note on live_edges in lookup_report.h.
+  int64_t expired = 0;
   for (auto const& sl : slices) {
-    DEV_VEC_KEY w_keys(static_cast<size_t>(sl.count));
-    DEV_VEC_VALUE w_vals(static_cast<size_t>(sl.count), 1);
-    auto const win = graph_src::stream_window(source, sl.w);
-    pack_kernel<<<1024, 256>>>(win.d_srcs, win.d_dsts,
-                               thrust::raw_pointer_cast(w_keys.data()),
-                               sl.count);
-    cudaDeviceSynchronize();
+    auto const win   = graph_src::stream_window(source, sl.w);
+    auto const n_win = static_cast<size_t>(sl.count);
 
-    DEV_VEC_KEY w_q(static_cast<size_t>(sl.count));
-    DEV_VEC_VALUE w_qf(static_cast<size_t>(sl.count), 0);
+    // A PMA HAS NO DELETE FUNCTION, SO A SLIDE IS ONE CALL. Deletion here is
+    // an update whose value is the empty value, so arrivals and expirations
+    // go into one key array with 1 beside the first half and VALUE_NONE
+    // beside the second. The two halves are not separable inside that call,
+    // so insert_ms and delete_ms are -1 rather than a guess and update_ms
+    // carries the slide. This figure plots the probe, not the slide, so there
+    // is nothing to lose by fusing and the structure is driven the way a PMA
+    // is meant to be driven. Same choice and same layout as the update study;
+    // see update_report.h.
+    //
+    // THE TWO QUERY ARGUMENTS ARE THE REQUIRED-AND-UNUSED PAIR the insertion
+    // path already passes, sized to the whole fused batch because that is
+    // what update_rpma is given.
+    double insert_ms = -1.0, delete_ms = -1.0, update_ms = -1.0;
+    int fused = 0;
 
-    auto const w0 = std::chrono::steady_clock::now();
-    update_rpma(rpma, w_keys, w_vals, w_q, w_qf, 0);
-    cudaDeviceSynchronize();
-    auto const w1 = std::chrono::steady_clock::now();
+    if (slide) {
+      auto const del   = graph_src::delete_window(source, sl.w);
+      auto const n_del = static_cast<size_t>(del.num_edges);
+
+      DEV_VEC_KEY u_keys(n_win + n_del);
+      DEV_VEC_VALUE u_vals(n_win + n_del);
+      thrust::fill(u_vals.begin(), u_vals.begin() + n_win, static_cast<VALUE_TYPE>(1));
+      thrust::fill(u_vals.begin() + n_win, u_vals.end(), VALUE_NONE);
+      pack_kernel<<<1024, 256>>>(win.d_srcs, win.d_dsts,
+                                 thrust::raw_pointer_cast(u_keys.data()),
+                                 static_cast<int64_t>(n_win));
+      if (n_del > 0) {
+        pack_kernel<<<1024, 256>>>(del.d_srcs, del.d_dsts,
+                                   thrust::raw_pointer_cast(u_keys.data()) + n_win,
+                                   static_cast<int64_t>(n_del));
+      }
+      DEV_VEC_KEY u_q(n_win + n_del);
+      DEV_VEC_VALUE u_qf(n_win + n_del, 0);
+      cudaDeviceSynchronize();
+
+      auto const u0 = std::chrono::steady_clock::now();
+      update_rpma(rpma, u_keys, u_vals, u_q, u_qf, 0);
+      cudaDeviceSynchronize();
+      auto const u1 = std::chrono::steady_clock::now();
+      update_ms     = std::chrono::duration<double, std::milli>(u1 - u0).count();
+      fused         = 1;
+      expired += graph_src::delete_expected_removed(source, sl.w);
+    } else {
+      DEV_VEC_KEY w_keys(n_win);
+      DEV_VEC_VALUE w_vals(n_win, 1);
+      pack_kernel<<<1024, 256>>>(win.d_srcs, win.d_dsts,
+                                 thrust::raw_pointer_cast(w_keys.data()),
+                                 sl.count);
+      DEV_VEC_KEY w_q(n_win);
+      DEV_VEC_VALUE w_qf(n_win, 0);
+      cudaDeviceSynchronize();
+
+      auto const w0 = std::chrono::steady_clock::now();
+      update_rpma(rpma, w_keys, w_vals, w_q, w_qf, 0);
+      cudaDeviceSynchronize();
+      auto const w1 = std::chrono::steady_clock::now();
+      insert_ms     = std::chrono::duration<double, std::milli>(w1 - w0).count();
+      update_ms     = insert_ms;
+    }
     cum += sl.count;
-    auto const insert_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
+
+    // THE ANSWER AT THIS WINDOW. Half the queries ask about edges this
+    // pipeline inserts, and those are a legitimate miss until their own
+    // window lands, so the expected answer moves with w instead of being one
+    // constant for the whole run. Rebuilt outside both timers.
+    auto const* h_want      = graph_src::host_query_expected(source, sl.w);
+    auto const expect_found = graph_src::query_expected_count(source, sl.w);
 
     // The clear is OUTSIDE the timer. locate_leaf_kernel_mixed only ever
     // writes a 1 on a hit, so the flags have to start at zero, but zeroing
@@ -267,14 +370,22 @@ int main(int argc, char** argv)
       wrong += (got != h_want[i]) ? 1 : 0;
     }
 
-    lookup::emit(lookup::Lookup{
+    auto row = lookup::Lookup{
       "LPMA", name, sl.pct, sl.w, sl.n_windows,
       base.num_vertices, base.num_edges, sl.count, cum,
       insert_ms, 0.0,
       std::chrono::duration<double, std::milli>(t1 - t0).count(),
-      n_q, n_found, expect_found, wrong,
+      n_q, graph_src::query_base_count(source), graph_src::query_batch_count(source),
+      n_found, expect_found, wrong,
       lookup::device_used_bytes() - before_build,
-      args.lookup_mix, args.lookup_draw, "search", note});
+      args.lookup_mix, args.lookup_draw, args.lookup_from, "search", note};
+    // SET BY NAME, not by position: see the note at the end of Lookup.
+    row.delete_ms  = delete_ms;
+    row.update_ms  = update_ms;
+    row.fused      = fused;
+    row.live_edges = slide ? (base.num_edges + cum - expired) : int64_t{-1};
+    row.history    = args.lookup_history;
+    lookup::emit(row, graph_src::window_stats(source, sl.w));
   }
 
   graph_src::destroy(source);

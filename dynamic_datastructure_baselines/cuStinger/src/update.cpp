@@ -24,9 +24,35 @@ using namespace std;
 /// Responsible for allocating the memory on the device.
 BatchUpdateData::BatchUpdateData(length_t batchSize_, bool isHost_, length_t nv_){
 	isHost = isHost_;
+
+	/* NOTE: MODIFIED FROM THE ORIGINAL. The arena was THREE BYTES SHORT, and
+	 * the shortfall is a constant rather than a function of either argument.
+	 *
+	 * The size below budgets nv_ entries each for `offsets` and
+	 * `vNumDuplicates`, but the carving a few lines down advances `offsets` by
+	 * (nv_+1) entries, because deviceUpdatesMerge reads d_off[tid+1] up to
+	 * tid == nv_-1 and so needs the extra terminator. Every other term matches
+	 * the carving exactly, so allocated minus consumed is 1 - sizeof(length_t)
+	 * = -3 for all nv_ and all batchSize_: the last three bytes of
+	 * `vNumDuplicates` always lie outside the allocation.
+	 *
+	 * It goes unnoticed on the unsorted insertion path, which never touches
+	 * vNumDuplicates -- deviceUpdatesSweep1 and Sweep2 use indDuplicate
+	 * instead -- so only the SORTED path writes out of bounds, via the
+	 * atomicAdd in markDuplicates and the accumulation in deviceUpdatesMerge.
+	 * Both arenas are affected: the host one overruns malloc's block and the
+	 * device one overruns cudaMalloc's, which is why the symptom was an
+	 * illegal memory access raised much later, from an unrelated cudaFree, and
+	 * why it moved when anything else changed the heap layout.
+	 *
+	 * ORIGINAL:
+	 *   numberBytes = batchSize_* (5 * sizeof(vertexId_t)+ 1* sizeof(length_t)) +
+	 *                 4*sizeof (length_t) +
+	 *                 nv_ * (2 * sizeof(length_t)) + 1;
+	 */
 	numberBytes = batchSize_* (5 * sizeof(vertexId_t)+ 1* sizeof(length_t)) + 
                   4*sizeof (length_t) +
-                  nv_ * (2 * sizeof(length_t)) + 1;
+                  nv_ * (2 * sizeof(length_t)) + sizeof(length_t) + 1;
 
 	if(isHost){
 		mem = (int8_t*)allocHostArray(numberBytes,sizeof(int8_t));

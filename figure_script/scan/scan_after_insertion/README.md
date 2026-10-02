@@ -12,6 +12,106 @@ repeat. Only what is specific to scanning is documented here.
 
 ---
 
+## Paper figures produced here
+
+One subsection per figure, named by the `--figure` argument that produces it.
+Only Figure 3 is implemented so far; everything else in this directory is the
+whole-graph scan that figure is built on top of.
+
+### Figure 3. Mixed update and scan under I1 and I2
+
+**Measures** the time to walk the neighbourhoods a batch asked for, on a
+structure that is absorbing insertions from the same batch, with the split
+between the two set by a ratio.
+
+**What the ratio is.** A batch holds insertions and scans together, and the
+percentage names the **update** share of the operations in it. It never cuts
+into a neighbour list: a scan operation is one source vertex with its whole
+1-hop neighbourhood read. So a window of 100 insertions at the 25% setting is
+a 400-operation batch, 100 insertions and 300 vertices scanned in full, and at
+the 75% setting it is 100 insertions and 33 scans. The vertices are drawn
+uniformly from the whole vertex set and not from the window's endpoints, so a
+vertex the window never touched is as likely to be asked for as a hub it just
+grew.
+
+**Only the walk is timed.** `walk_ms` is the traversal with the neighbours
+counted and not stored, and it is the column this figure plots. There is no
+materialising pass: three of the seven materialise through a whole-graph call
+that takes no vertex list, so a `scan_ms` beside a sampled walk would be the
+one column that is not comparable. The insertion half of the batch is timed
+separately as `insert_ms` and is never folded into the scan number.
+
+**Flags**
+
+```bash
+./run_scan.sh --figure 3
+```
+
+which expands to scales 22 to 27, batches of 0.1, 1 and 10 percent of the
+base cut into ten windows, update shares of 25, 50 and 75 percent, and one
+sweep per arrival model:
+
+```
+I1   --stream_order uniform --stream_shape monotone    --stream_hot 0 --batch_gamma 1
+I2   --stream_order bursty  --stream_shape alternating --stream_hot 3 --batch_gamma 1.5
+```
+
+LANCE additionally runs behind `--inline_low_degree 1 --partition 1
+--iceberg 1 --sector 1 --rmm_pool --scan_work 0`, which the script holds and
+which is not optional. The four raw stream flags are refused alongside
+`--figure`, because overriding one of them gives a stream that is neither I1
+nor I2.
+
+**Why the ladder stops at 10, and the bound is I2's rather than I1's.** At
+the 25% setting a window of W insertions carries 3W scans, and the draw is
+without replacement, so 3W cannot exceed the vertex count: past that the draw
+is cut to |V| and the row goes on reporting a ratio it is no longer running
+at.
+
+Under I1 the windows are even, so with edge factor 16 and ten windows a
+window holds `0.016p·|V|` edges at `--pcts p` and 3W reaches |V| at p = 20.8.
+Twenty would fit.
+
+Under I2 they are not, and this is what sets the limit. `--stream_shape
+alternating` with `--stream_hot 3` makes a hot window four times a quiet one,
+so five hot and five quiet weight to 25 and a hot window takes 16 percent of
+the batch against a 10 percent mean. At `--pcts 20` a hot window is `0.51·|V|`
+edges and asks for `1.54·|V|` scans, which is cut to |V| — 1.95W rather than
+3W, so those five windows run at about 34 percent updates while the row still
+says 25. At `--pcts 10` a hot window asks for `0.77·|V|` and fits, which is
+where the ladder stops. 40 and 80 are left to Figure 1, where there are no
+queries to size.
+
+A clamped row is still visible rather than silent: `scan_V` reports how many
+vertices were actually asked for, so a cell that hit the bound can be caught
+by comparing it against `window_E`.
+
+**Plotted from** `walk_ms` against the ratio, off the `SCAN` rows, ten per
+cell, with `scan_V` as the operation count and `scanned_E` as the neighbours
+returned.
+
+**Relates to** *Towards Sufficient GPU-accelerated Dynamic Graph Management:
+Survey and Experiment* (Lin, Zou, Su, PVLDB 18(3):599-612) in two places. The
+workload is its **Figure 7**: "we first choose three update-query ratios: 25%,
+50%, and 75% updates... We use edge existence check and neighborhood scan as
+possible queries here." The draw is its **section 5.3**: "We uniformly sample
+vertices for 1-hop neighborhood scans."
+
+**One thing their Figure 7 is not.** It is pipelined, not concurrent. LPMA
+wins it by reordering the batch and running every update before every query,
+and the survey says the other six "do not provide native support for mixed
+workloads, suffering from the overhead of switching between update and query
+logic." Their concurrent experiment is Figure 13, where they added a
+coarse-grained lock to LPMA's tree and fine-grained locks to faimGraph's pages
+themselves. This figure is the pipelined one.
+
+**Ours** is the arrival model. Their mixed batch has one stream; this one runs
+both, so the query load oscillates with the update load rather than arriving
+at a constant rate: under I2 a hot window takes four times the insertions and,
+because the query count is tied to the insertion count, four times the scans.
+
+---
+
 ## Reproducing it
 
 Nothing is built or run on the host. `run_scan.sh` drives everything through
@@ -31,6 +131,11 @@ docker exec lucid_burnell bash -lc \
 
 ```bash
 cd figure_script/scan/scan_after_insertion
+./run_scan.sh --figure 3               # exactly Figure 3, both arrivals
+./run_scan.sh --figure 3 --arrivals I2 # one arrival model
+./run_scan.sh --figure 3 --ratios 50   # one update share
+./run_scan.sh --figure 3 --scales 24   # the preset, narrowed
+
 ./run_scan.sh                          # scales 24 and 25, the full ladder
 ./run_scan.sh --scales 24
 ./run_scan.sh --pcts "0.1 1 10"
@@ -188,6 +293,10 @@ the pass it is not checking.
 `walk_ms` and `scan_ms` are the two sinks above, and `total_ms` is
 `index_ms + scan_ms`, the only column every baseline fills.
 
+A mixed batch has no materializing sink at all, so its rows carry `scan_ms` at
+-1 and `total_ms` falls back to `index_ms + walk_ms`. That is the only case in
+which the two definitions differ.
+
 For LANCE this split is why `molt_extract_adjacency` is built from two pieces.
 `molt_extract_prepare` does the per-vertex work and is charged to `index_ms`;
 `molt_extract_launch` is the two bin kernels and nothing else. **Both sinks
@@ -292,6 +401,10 @@ against the other six's materialization, and its walk-against-materialize
 table filters on `walk_ms >= 0` and therefore drops Hornet entirely. Read the
 walk comparison off `walk_ms` for the six and off `scan_ms` for Hornet until
 Hornet sets `walk_ms` and leaves `scan_ms` at -1.
+
+Figure 3 is not affected by this. In a mixed batch every baseline including
+Hornet reports its walk in `walk_ms` and leaves `scan_ms` at -1, so the column
+to read is the same for all seven.
 
 **The logs in `logs/` predate the walk sinks.** They were produced on
 2026-09-29 against binaries that materialized in every baseline; the five walk

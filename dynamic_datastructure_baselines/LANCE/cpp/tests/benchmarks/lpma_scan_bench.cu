@@ -13,6 +13,7 @@
 
 #include "benchmarks/bench_args.h"
 #include "benchmarks/scan_report.h"
+#include "benchmarks/scan_sample.h"
 #include "benchmarks/scan_stages.h"
 #include "benchmarks/scan_verify.h"
 #include "utilities/graph_source.h"
@@ -85,6 +86,8 @@ int main(int argc, char** argv)
   auto* source = args.file ? graph_src::create_from_file(args.file, args.device, args.symmetrize)
                            : graph_src::create_rmat(
                                args.rmat_scale, args.rmat_edge_factor, args.device, args.symmetrize);
+  graph_src::set_batch_gamma(source, args.batch_gamma);
+  graph_src::set_stream_shape(source, graph_src::parse_stream_shape(args.stream_shape));
   auto const base  = graph_src::edges(source);
   auto const* name = graph_src::label(source);
 
@@ -102,7 +105,7 @@ int main(int argc, char** argv)
   cudaDeviceSynchronize();
 
   auto const pcts   = scanning::parse_pcts(args.pcts);
-  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source);
+  auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
 
   // LPMA'S OWN NEIGHBOUR RETRIEVAL, not a sweep of every slot. rpma.cuh ships
   // query_rpma, which answers "the neighbours of these sources" with three
@@ -128,12 +131,25 @@ int main(int argc, char** argv)
                       given.begin(), scanning::pack_t{});
   }
 
-  auto const n_src = static_cast<SIZE_TYPE>(base.num_vertices);
-  DEV_VEC_SIZE d_srcs(n_src);
+  auto const n_all = static_cast<SIZE_TYPE>(base.num_vertices);
+  DEV_VEC_SIZE d_srcs(n_all);
   thrust::sequence(d_srcs.begin(), d_srcs.end(), SIZE_TYPE{0});
-  DEV_VEC_KEY d_constraint(n_src, 1);
-  DEV_VEC_SIZE d_len(n_src + 2), d_off(n_src + 2);
+  DEV_VEC_KEY d_constraint(n_all, 1);
+  DEV_VEC_SIZE d_len(n_all + 2), d_off(n_all + 2);
   cudaDeviceSynchronize();
+
+  // THE QUERY HALF OF THE BATCH, off unless --scan_ratio asks for it; see
+  // scan_sample.h. LPMA needs no new kernel for it: get_nbrlist already takes
+  // the sources it should answer for, which is why query_rpma exists at all,
+  // so a sampled scan is the same three kernels over a shorter source list.
+  scanning::reject_verify_with_sampling(args.verify, args.scan_ratio);
+  scanning::Sampler sampler(args.scan_ratio, static_cast<uint64_t>(args.scan_seed),
+                            base.num_vertices);
+  scanning::DegreeTable degs;
+  if (sampler.on()) {
+    degs.init(base.num_vertices);
+    degs.add(base.d_srcs, base.num_edges);
+  }
 
   int64_t cum = 0;
   for (auto const& sl : slices) {
@@ -157,6 +173,23 @@ int main(int argc, char** argv)
       thrust::transform(thrust::device,
                         win.d_srcs, win.d_srcs + n_win, win.d_dsts,
                         given.begin() + at, scanning::pack_t{});
+    }
+
+    // WHICH SOURCES THIS WINDOW ANSWERS FOR. The whole vertex set unless the
+    // batch is mixed, in which case the drawn sample replaces the prefix of
+    // d_srcs and the three kernels are launched over k sources instead of all
+    // of them. d_len, d_off and d_constraint were sized for the whole set, so
+    // a shorter list needs no reallocation.
+    auto n_src        = n_all;
+    int64_t k         = 0;
+    int32_t const* d_smp = nullptr;
+    if (sampler.on()) {
+      degs.add(win.d_srcs, n_win);
+      d_smp = sampler.draw(scanning::scan_ops(n_win, args.scan_ratio), sl.w, &k);
+      cudaMemcpy(RAW_PTR(d_srcs), d_smp, static_cast<size_t>(k) * sizeof(SIZE_TYPE),
+                 cudaMemcpyDeviceToDevice);
+      cudaDeviceSynchronize();
+      n_src = static_cast<SIZE_TYPE>(k);
     }
 
     // INDEX. Each source's neighbour-list length and its offset, which is
@@ -239,15 +272,21 @@ int main(int argc, char** argv)
     std::snprintf(note, sizeof(note), "dynamic; levels=%d; get_nbrlist",
                   int(rpma.tree_height) + 1);
 
+    // A MIXED BATCH REPORTS THE WALK AND NOTHING ELSE, so the materialising
+    // pass above stops being a measurement and becomes the untimed source of
+    // the count: get_nbrlist_kernel writes nothing with store false, so there
+    // is no other way to say how many neighbours the traversal reached.
     scanning::emit(scanning::Scan{
       "LPMA", name, sl.pct, sl.w, sl.n_windows,
       base.num_vertices, base.num_edges, n_win, cum,
       std::chrono::duration<double, std::milli>(w1 - w0).count(),
       std::chrono::duration<double, std::milli>(i1 - i0).count(),
-      std::chrono::duration<double, std::milli>(s1 - s0).count(),
-      emitted, base.num_edges + cum,
+      sampler.on() ? -1.0 : std::chrono::duration<double, std::milli>(s1 - s0).count(),
+      emitted,
+      sampler.on() ? degs.sum_over(d_smp, k) : base.num_edges + cum,
       scanning::device_used_bytes() - before_build, verified, note,
-      std::chrono::duration<double, std::milli>(k1 - k0).count()});
+      std::chrono::duration<double, std::milli>(k1 - k0).count(),
+      args.scan_ratio, sampler.on() ? k : int64_t{-1}});
   }
 
   graph_src::destroy(source);

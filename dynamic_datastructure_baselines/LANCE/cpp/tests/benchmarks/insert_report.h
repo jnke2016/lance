@@ -94,6 +94,32 @@ inline void emit(Record const& r)
   std::fflush(stdout);
 }
 
+// ONE LINE PER RUN, saying what is in the batch before anything is inserted.
+//
+// `--batch_gamma` changes WHICH edges the batch contains, and like the stream
+// knobs it is invisible in a time, so it is reported rather than trusted.
+// `top1_share` is the share of the batch whose major sits in the top 1% of
+// vertices by BASE out-degree, a set fixed before the batch is drawn, so it is
+// comparable across gammas and across datasets. It must rise with gamma; a run
+// where it does not has not done what its flag says.
+//
+// Templated on the stats type so this header stays free of graph_source and
+// its rmm/raft includes. Call it with graph_src::batch_stats(source).
+template <typename Stats>
+inline void emit_batch(char const* baseline, char const* graph, double pct, Stats const& s)
+{
+  std::printf("BATCH baseline=%s graph=\"%s\" pct=%.3f batch_E=%lld "
+              "gamma=%.3f top1_share=%.4f top1_cutoff_deg=%lld\n",
+              baseline,
+              graph,
+              pct,
+              static_cast<long long>(s.edges),
+              s.gamma,
+              s.top1_share,
+              static_cast<long long>(s.top1_cutoff_degree));
+  std::fflush(stdout);
+}
+
 // ONE LINE PER WINDOW, for the streaming protocol.
 //
 // Separate from INSERT rather than folded into it, because the two answer
@@ -112,6 +138,7 @@ struct Window {
   int w{0};                  // window index, 0-based
   int n_windows{0};
   double hot{0.0};           // timestamp skew the windows were cut with
+  char const* order{"?"};    // arrival order the windows were cut with
   int64_t num_vertices{0};
   int64_t base_edges{0};
   int64_t window_edges{0};   // edges in this window
@@ -121,6 +148,22 @@ struct Window {
   int64_t base_bytes{-1};    // resident after the build, before any window
   int64_t total_bytes{-1};   // resident after this window
   char const* note{""};
+
+  // WHAT THE STREAM PUT IN THIS WINDOW, filled from graph_src::window_stats
+  // by the emit overload below, and reported for BOTH orders so the two are
+  // read off the same columns rather than argued about. Neither knob is
+  // visible in a time: `hot` only changes how many edges a window holds and
+  // `order` only changes whose edges they are. `period` says hot or quiet so
+  // the reader does not have to infer it from window_pct, and edges_per_src
+  // with top_src_share is the burst evidence, sitting just above 1 under
+  // uniform, where almost every edge brings a major of its own, and rising
+  // with hub degree under bursty, where a woken hub delivers its whole
+  // neighbourhood inside one window.
+  double window_pct{-1.0};
+  char const* period{"?"};
+  int64_t distinct_srcs{-1};
+  double edges_per_src{-1.0};
+  double top_src_share{-1.0};
 };
 
 inline void emit(Window const& r)
@@ -135,8 +178,10 @@ inline void emit(Window const& r)
 
   std::printf(
     "STREAM baseline=%s graph=\"%s\" pct=%.3f w=%d n_windows=%d hot=%.2f "
-    "V=%lld base_E=%lld window_E=%lld cum_E=%lld applied_E=%lld "
+    "order=%s V=%lld base_E=%lld window_E=%lld cum_E=%lld applied_E=%lld "
     "insert_ms=%.3f base_MiB=%.3f total_MiB=%.3f delta_MiB=%.3f "
+    "window_pct=%.3f period=%s distinct_srcs=%lld "
+    "edges_per_src=%.3f top_src_share=%.4f "
     "total_B_per_edge=%.3f insert_Medges_per_s=%.3f note=\"%s\"\n",
     r.baseline,
     r.graph,
@@ -144,6 +189,7 @@ inline void emit(Window const& r)
     r.w,
     r.n_windows,
     r.hot,
+    r.order,
     static_cast<long long>(r.num_vertices),
     static_cast<long long>(r.base_edges),
     static_cast<long long>(r.window_edges),
@@ -153,6 +199,11 @@ inline void emit(Window const& r)
     mib(r.base_bytes),
     mib(r.total_bytes),
     mib(delta),
+    r.window_pct,
+    r.period,
+    static_cast<long long>(r.distinct_srcs),
+    r.edges_per_src,
+    r.top_src_share,
     (r.total_bytes < 0 || total_edges == 0)
       ? -1.0
       : static_cast<double>(r.total_bytes) / static_cast<double>(total_edges),
@@ -161,6 +212,19 @@ inline void emit(Window const& r)
       : static_cast<double>(r.window_edges) / (r.insert_ms * 1000.0),
     r.note);
   std::fflush(stdout);
+}
+
+// Templated on the stats type so this header stays free of graph_source and
+// its rmm/raft includes. Call it with graph_src::window_stats(source, w).
+template <typename Stats>
+inline void emit(Window r, Stats const& s)
+{
+  r.window_pct    = s.pct_of_batch;
+  r.period        = s.period;
+  r.distinct_srcs = s.distinct_srcs;
+  r.edges_per_src = s.edges_per_src;
+  r.top_src_share = s.top_src_share;
+  emit(r);
 }
 
 }  // namespace insertion
