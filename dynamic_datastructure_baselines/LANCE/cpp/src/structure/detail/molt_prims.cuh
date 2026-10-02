@@ -1616,8 +1616,7 @@ __device__ inline bool molt_locate_edge(molt_device_view_t<vertex_t, edge_t> con
   }
 
   int32_t slot = -1;
-  bool mark    = false;
-  if (!molt_partition_find<vertex_t, edge_t>(view, desc, v, key, unit_out, &slot, &mark)) {
+  if (!molt_partition_find<vertex_t, edge_t>(view, desc, v, key, unit_out, &slot)) {
     return false;
   }
   *cls_out  = static_cast<uint32_t>(geometry::multi_leaf_class);

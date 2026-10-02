@@ -331,11 +331,26 @@ fi
 # Gunrock additionally needs its load factor lowered from the default 0.70 at
 # scale 26, where its per-vertex tables otherwise exhaust the slab pool they
 # share. See the footprint experiment's README.
+#
+# NOTE 2026-10-01: the small-scale arm added. The list shrinks as the scale
+# RISES, because the reason a baseline is dropped is that it ran out of
+# memory, so the catch-all was written for 27 and above. A scale BELOW the
+# ladder fell into that same catch-all and silently got the three-baseline
+# list, when a small graph is the one case where all seven certainly fit.
+# ORIGINAL:
+#   22|23|24|25) echo "MOLT HORNET CUSTINGER FAIMGRAPH GUNROCK GPMA LPMA" ;;
+#   26)          echo "MOLT HORNET FAIMGRAPH GUNROCK" ;;
+#   *)           echo "MOLT HORNET FAIMGRAPH" ;;
 baselines_for_scale() {
   case "$1" in
-    22|23|24|25) echo "MOLT HORNET CUSTINGER FAIMGRAPH GUNROCK GPMA LPMA" ;;
     26)          echo "MOLT HORNET FAIMGRAPH GUNROCK" ;;
-    *)           echo "MOLT HORNET FAIMGRAPH" ;;
+    *)
+      if [ "$1" -le 25 ]; then
+        echo "MOLT HORNET CUSTINGER FAIMGRAPH GUNROCK GPMA LPMA"
+      else
+        echo "MOLT HORNET FAIMGRAPH"
+      fi
+      ;;
   esac
 }
 

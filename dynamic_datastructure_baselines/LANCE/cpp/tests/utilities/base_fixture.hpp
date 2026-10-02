@@ -298,7 +298,6 @@ inline auto parse_test_options(int argc, char** argv)
       "inline_low_degree",
       "MOLT: store degree-1 (and degree-2 at int32) neighbours in the descriptor",
       cxxopts::value<bool>()->default_value("true"))(
-)->default_value("true"))(
       "partition",
       "MOLT: hash a key to its leaf instead of descending an index to it",
       cxxopts::value<bool>()->default_value("false"))(
