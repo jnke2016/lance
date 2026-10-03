@@ -110,7 +110,20 @@ int main(int argc, char** argv)
   std::unique_ptr<pool_mr_t> pool_mr;
   std::unique_ptr<stats_mr_t> stats_mr;
   if (args.rmm_pool) {
-    pool_mr  = std::make_unique<pool_mr_t>(&cuda_mr, size_t{1} << 30);
+    // MAXPOOL: pre-grab one large contiguous arena up front rather than letting the
+    // pool grow in geometric chunks. At high scale a single big request (the batch
+    // and structure) can fail to FRAGMENTATION on a device that still holds the free
+    // bytes, which is what the 22.8 GiB failure on an otherwise-empty 95 GiB card was.
+    // The base R-MAT source was allocated before this on the default resource, so the
+    // pool takes a share of what is free NOW; the statistics adaptor still counts only
+    // the bytes actually sub-allocated, so the memory columns stay honest.
+    // ORIGINAL: pool_mr_t(&cuda_mr, size_t{1} << 30) — 1 GiB initial, grow on demand.
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    // the pool requires the initial size to be a multiple of 256 bytes, so round down.
+    size_t pool_sz = static_cast<size_t>(static_cast<double>(free_b) * 0.90);
+    pool_sz &= ~static_cast<size_t>(255);
+    pool_mr  = std::make_unique<pool_mr_t>(&cuda_mr, pool_sz, pool_sz);
     stats_mr = std::make_unique<stats_mr_t>(pool_mr.get());
     rmm::mr::set_current_device_resource_ref(*stats_mr);
   }
@@ -144,6 +157,9 @@ int main(int argc, char** argv)
       args.partition,
       args.iceberg,
       args.sector);
+  // INSERT-TIME INTENT, set after the build since create_molt_graph does not grow
+  // levels. Off leaves the structure identical to the shipped one; see bench_args.h.
+  graph.set_allow_deep_levels(args.deep_levels);
   handle.sync_stream();
 
   // THE INSERTION STREAM, cut exactly as the lookup study cuts it.
@@ -192,11 +208,12 @@ int main(int argc, char** argv)
   char note[224];
   std::snprintf(note,
                 sizeof(note),
-                "inline=%d partition=%d iceberg=%d sector=%d rmm_pool=%d hot=%.2f order=%s",
+                "inline=%d partition=%d iceberg=%d sector=%d deep_levels=%d rmm_pool=%d hot=%.2f order=%s",
                 int(args.inline_low_degree),
                 int(args.partition),
                 int(args.iceberg),
                 int(args.sector),
+                int(args.deep_levels),
                 int(args.rmm_pool),
                 args.stream_hot, args.stream_order);
 

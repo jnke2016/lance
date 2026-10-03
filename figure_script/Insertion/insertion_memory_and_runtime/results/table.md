@@ -454,6 +454,206 @@ edges already there.
 
 ---
 
+## Scale 14, streaming
+
+### Total insertion time over all windows, ms
+
+|           | 0.1% |   1% |   10% |   20% |  40% |   80% |
+|-----------|------|------|-------|-------|------|-------|
+| LANCE     | 9.87 | 7.75 | 11.54 | 11.51 | 9.61 | 11.64 |
+| Hornet    |  n/a |  n/a |   n/a |   n/a |  n/a |   n/a |
+| cuStinger |  n/a |  n/a |   n/a |   n/a |  n/a |   n/a |
+| faimGraph |  n/a |  n/a |   n/a |   n/a |  n/a |   n/a |
+| Gunrock   |  n/a |  n/a |   n/a |   n/a |  n/a |   n/a |
+| GPMA      |  n/a |  n/a |   n/a |   n/a |  n/a |   n/a |
+| LPMA      |  n/a |  n/a |   n/a |   n/a |  n/a |   n/a |
+
+### First window, ms
+
+|           | 0.1% |   1% |  10% |  20% |  40% |  80% |
+|-----------|------|------|------|------|------|------|
+| LANCE     | 6.55 | 1.79 | 6.62 | 6.58 | 2.16 | 6.32 |
+| Hornet    |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| cuStinger |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| faimGraph |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| Gunrock   |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| GPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| LPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+
+### Last window, ms
+
+|           | 0.1% |   1% |  10% |  20% |  40% |  80% |
+|-----------|------|------|------|------|------|------|
+| LANCE     | 0.32 | 0.67 | 0.53 | 0.55 | 0.79 | 0.56 |
+| Hornet    |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| cuStinger |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| faimGraph |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| Gunrock   |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| GPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| LPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+
+### Degradation, last window / first window
+
+|           | 0.1% |   1% |  10% |  20% |  40% |  80% |
+|-----------|------|------|------|------|------|------|
+| LANCE     | 0.05 | 0.37 | 0.08 | 0.08 | 0.37 | 0.09 |
+| Hornet    |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| cuStinger |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| faimGraph |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| Gunrock   |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| GPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| LPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+
+### Throughput over the whole sequence, Medge/s
+
+|           | 0.1% |  1% | 10% | 20% | 40% |  80% |
+|-----------|------|-----|-----|-----|-----|------|
+| LANCE     |  0.0 | 0.3 | 1.8 | 3.7 | 8.9 | 14.6 |
+| Hornet    |  n/a | n/a | n/a | n/a | n/a |  n/a |
+| cuStinger |  n/a | n/a | n/a | n/a | n/a |  n/a |
+| faimGraph |  n/a | n/a | n/a | n/a | n/a |  n/a |
+| Gunrock   |  n/a | n/a | n/a | n/a | n/a |  n/a |
+| GPMA      |  n/a | n/a | n/a | n/a | n/a |  n/a |
+| LPMA      |  n/a | n/a | n/a | n/a | n/a |  n/a |
+
+### Device memory added over the sequence, MiB
+
+|           | 0.1% |  1% | 10% | 20% | 40% | 80% |
+|-----------|------|-----|-----|-----|-----|-----|
+| LANCE     |    0 |   0 |   0 |   0 |   1 |   3 |
+| Hornet    |  n/a | n/a | n/a | n/a | n/a | n/a |
+| cuStinger |  n/a | n/a | n/a | n/a | n/a | n/a |
+| faimGraph |  n/a | n/a | n/a | n/a | n/a | n/a |
+| Gunrock   |  n/a | n/a | n/a | n/a | n/a | n/a |
+| GPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+| LPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+
+### Total bytes per edge at the last window
+
+|           |  0.1% |    1% |   10% |   20% |   40% |   80% |
+|-----------|-------|-------|-------|-------|-------|-------|
+| LANCE     | 30.75 | 30.56 | 28.77 | 27.07 | 24.39 | 26.26 |
+| Hornet    |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| cuStinger |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| faimGraph |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| Gunrock   |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| GPMA      |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| LPMA      |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+
+### Windows per cell
+
+|           | 0.1% |  1% | 10% | 20% | 40% | 80% |
+|-----------|------|-----|-----|-----|-----|-----|
+| LANCE     |   10 |  10 |  10 |  10 |  10 |  10 |
+| Hornet    |  n/a | n/a | n/a | n/a | n/a | n/a |
+| cuStinger |  n/a | n/a | n/a | n/a | n/a | n/a |
+| faimGraph |  n/a | n/a | n/a | n/a | n/a | n/a |
+| Gunrock   |  n/a | n/a | n/a | n/a | n/a | n/a |
+| GPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+| LPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+
+---
+
+## Scale 22, streaming
+
+### Total insertion time over all windows, ms
+
+|           |  0.1% |    1% |   10% |   20% |   40% |   80% |
+|-----------|-------|-------|-------|-------|-------|-------|
+| LANCE     | 13.12 |  6.75 | 14.76 | 19.91 | 22.96 | 34.15 |
+| Hornet    |  9.46 | 12.38 | 67.34 | 51.21 | 46.24 | 88.43 |
+| cuStinger |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| faimGraph |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| Gunrock   |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| GPMA      |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| LPMA      |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+
+### First window, ms
+
+|           | 0.1% |   1% |  10% |  20% |  40% |   80% |
+|-----------|------|------|------|------|------|-------|
+| LANCE     | 7.12 | 1.32 | 6.88 | 8.14 | 7.70 |  9.09 |
+| Hornet    | 4.68 | 4.98 | 8.40 | 8.14 | 9.12 | 13.15 |
+| cuStinger |  n/a |  n/a |  n/a |  n/a |  n/a |   n/a |
+| faimGraph |  n/a |  n/a |  n/a |  n/a |  n/a |   n/a |
+| Gunrock   |  n/a |  n/a |  n/a |  n/a |  n/a |   n/a |
+| GPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |   n/a |
+| LPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |   n/a |
+
+### Last window, ms
+
+|           | 0.1% |   1% |   10% |  20% |  40% |  80% |
+|-----------|------|------|-------|------|------|------|
+| LANCE     | 0.61 | 0.55 |  0.73 | 1.04 | 1.11 | 1.60 |
+| Hornet    | 0.42 | 0.49 | 15.95 | 2.76 | 3.09 | 3.69 |
+| cuStinger |  n/a |  n/a |   n/a |  n/a |  n/a |  n/a |
+| faimGraph |  n/a |  n/a |   n/a |  n/a |  n/a |  n/a |
+| Gunrock   |  n/a |  n/a |   n/a |  n/a |  n/a |  n/a |
+| GPMA      |  n/a |  n/a |   n/a |  n/a |  n/a |  n/a |
+| LPMA      |  n/a |  n/a |   n/a |  n/a |  n/a |  n/a |
+
+### Degradation, last window / first window
+
+|           | 0.1% |   1% |  10% |  20% |  40% |  80% |
+|-----------|------|------|------|------|------|------|
+| LANCE     | 0.09 | 0.41 | 0.11 | 0.13 | 0.14 | 0.18 |
+| Hornet    | 0.09 | 0.10 | 1.90 | 0.34 | 0.34 | 0.28 |
+| cuStinger |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| faimGraph |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| Gunrock   |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| GPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+| LPMA      |  n/a |  n/a |  n/a |  n/a |  n/a |  n/a |
+
+### Throughput over the whole sequence, Medge/s
+
+|           | 0.1% |   1% |   10% |   20% |    40% |    80% |
+|-----------|------|------|-------|-------|--------|--------|
+| LANCE     |  4.9 | 95.0 | 434.7 | 644.5 | 1117.6 | 1502.7 |
+| Hornet    |  6.8 | 51.8 |  95.3 | 250.5 |  554.9 |  580.4 |
+| cuStinger |  n/a |  n/a |   n/a |   n/a |    n/a |    n/a |
+| faimGraph |  n/a |  n/a |   n/a |   n/a |    n/a |    n/a |
+| Gunrock   |  n/a |  n/a |   n/a |   n/a |    n/a |    n/a |
+| GPMA      |  n/a |  n/a |   n/a |   n/a |    n/a |    n/a |
+| LPMA      |  n/a |  n/a |   n/a |   n/a |    n/a |    n/a |
+
+### Device memory added over the sequence, MiB
+
+|           | 0.1% |  1% | 10% | 20% | 40% | 80% |
+|-----------|------|-----|-----|-----|-----|-----|
+| LANCE     |    1 |   7 |  86 | 172 | 348 | 702 |
+| Hornet    |    2 |  44 | 172 | 242 | 480 | 884 |
+| cuStinger |  n/a | n/a | n/a | n/a | n/a | n/a |
+| faimGraph |  n/a | n/a | n/a | n/a | n/a | n/a |
+| Gunrock   |  n/a | n/a | n/a | n/a | n/a | n/a |
+| GPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+| LPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+
+### Total bytes per edge at the last window
+
+|           |  0.1% |    1% |   10% |   20% |   40% |   80% |
+|-----------|-------|-------|-------|-------|-------|-------|
+| LANCE     |  6.08 |  6.14 |  6.80 |  7.41 |  8.40 |  9.76 |
+| Hornet    | 12.83 | 13.40 | 14.21 | 13.97 | 14.76 | 15.15 |
+| cuStinger |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| faimGraph |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| Gunrock   |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| GPMA      |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+| LPMA      |   n/a |   n/a |   n/a |   n/a |   n/a |   n/a |
+
+### Windows per cell
+
+|           | 0.1% |  1% | 10% | 20% | 40% | 80% |
+|-----------|------|-----|-----|-----|-----|-----|
+| LANCE     |   10 |  10 |  10 |  10 |  10 |  10 |
+| Hornet    |   10 |  10 |  10 |  10 |  10 |  10 |
+| cuStinger |  n/a | n/a | n/a | n/a | n/a | n/a |
+| faimGraph |  n/a | n/a | n/a | n/a | n/a | n/a |
+| Gunrock   |  n/a | n/a | n/a | n/a | n/a | n/a |
+| GPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+| LPMA      |  n/a | n/a | n/a | n/a | n/a | n/a |
+
+---
+
 ## Scale 25, streaming
 
 ### Total insertion time over all windows, ms

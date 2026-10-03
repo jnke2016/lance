@@ -98,7 +98,16 @@ void cuStinger::reAllocateMemoryAfterSweep1(BatchUpdate &bu, length_t& requireAl
 
 
 		// Modify the data structure on the device. This includes copying all the data concurrently on the device.
-			copyMultipleAdjacencies(olddVD,d_requireUpdates,countUnique);
+		/* NOTE: MODIFIED FROM THE ORIGINAL. The copy was launched and the old
+		 * blocks were released with no sync between them. The copy reads those
+		 * blocks. Wait until it finishes before releasing them.
+		 *
+		 * ORIGINAL:
+		 *   copyMultipleAdjacencies(olddVD,d_requireUpdates,countUnique);
+		 */
+		// copyMultipleAdjacencies(olddVD,d_requireUpdates,countUnique);
+		copyMultipleAdjacencies(olddVD,d_requireUpdates,countUnique);
+		checkCudaErrors(cudaDeviceSynchronize());
 
 		// cudaEvent_t ce_start,ce_stop;
 		// start_clock(ce_start, ce_stop);

@@ -49,6 +49,20 @@ namespace cugraph {
 
 namespace detail {
 
+// NOTE 2026-10-02: where each class's blocks start, and how wide one is, for
+// every class at once.
+//
+// The placement transform below used to carry this as eight separate captures,
+// p0/p1/p2, b0/b1/b2 and u0/u1, which is the ladder written out by hand inside
+// a device lambda. One POD keeps the lambda a loop over num_size_classes.
+// At namespace scope rather than inside the function because an extended
+// device lambda must not capture a local class type.
+struct molt_class_bases_t {
+  uint32_t const* off[molt_num_size_classes]{};  // this source's rank inside its class
+  molt_unit_t base[molt_num_size_classes]{};     // the class bump before this launch
+  molt_unit_t units[molt_num_size_classes]{};    // units in one block of the class
+};
+
 }  // namespace detail
 
 template <typename vertex_t, typename edge_t, bool store_transposed, bool multi_gpu>
@@ -250,7 +264,10 @@ edge_t molt_insert_edges(raft::handle_t const& handle,
         minors.data(),
         recs.data(),
         static_cast<uint32_t>(n_src),
-        graph.inline_low_degree());
+        graph.inline_low_degree(),
+        // NOTE 2026-10-02: added. Only molt_class_for reads it, and only to
+        // decide whether the 16 B class is on offer; see molt_min_leaf_class.
+        graph.has_partitioned());
   }
 
   // Reservation, one stream per size class. A vertex that ends at height 1 takes
@@ -261,9 +278,16 @@ edge_t molt_insert_edges(raft::handle_t const& handle,
   // all of it, which is what this did, wasted 56% of a class-1 root leaf and 75%
   // of a class-0 one on every insert that promoted or created a vertex.
   rmm::device_uvector<uint32_t> n_units(n_src, handle.get_stream());
+  // NOTE 2026-10-02: one more initializer under MOLT_16B_LEAF, for the same
+  // reason as molt_pool_t's chunk_bases_: device_uvector has no default
+  // constructor, so the array has to name every element.
+  // ORIGINAL: three initializers.
   rmm::device_uvector<uint32_t> off_c[molt_num_size_classes]{
     rmm::device_uvector<uint32_t>(n_src, handle.get_stream()),
     rmm::device_uvector<uint32_t>(n_src, handle.get_stream()),
+#ifdef MOLT_16B_LEAF
+    rmm::device_uvector<uint32_t>(n_src, handle.get_stream()),
+#endif
     rmm::device_uvector<uint32_t>(n_src, handle.get_stream())};
   rmm::device_uvector<uint32_t> root_off(n_src, handle.get_stream());
   molt_unit_t base_c[molt_num_size_classes]{};
@@ -290,15 +314,20 @@ edge_t molt_insert_edges(raft::handle_t const& handle,
   // Then the largest class: leaves this vertex does not take from a small class,
   // followed by its index nodes.
   auto const cls2 = static_cast<uint32_t>(molt_num_size_classes - 1);
-  thrust::transform(
+    thrust::transform(
     handle.get_thrust_policy(),
     recs.begin(),
     recs.end(),
     n_units.begin(),
-    [] __device__(detail::molt_apply_rec_t<vertex_t, edge_t> const& r) -> uint32_t {
-      return (detail::molt_takes_small_leaf(r, 0u) || detail::molt_takes_small_leaf(r, 1u))
-               ? 0u
-               : r.n_leaves;
+    // NOTE 2026-10-02: a loop over every small class rather than classes 0 and
+    // 1 written out. `cls2` is already the top class by name, so this is the
+    // last place in the reservation that counted the ladder.
+    // ORIGINAL: (molt_takes_small_leaf(r, 0u) || molt_takes_small_leaf(r, 1u))
+    [cls2] __device__(detail::molt_apply_rec_t<vertex_t, edge_t> const& r) -> uint32_t {
+      for (uint32_t c = 0; c < cls2; ++c) {
+        if (detail::molt_takes_small_leaf(r, c)) { return 0u; }
+      }
+      return r.n_leaves;
     });
   thrust::exclusive_scan(
     handle.get_thrust_policy(), n_units.begin(), n_units.end(), off_c[cls2].begin());
@@ -330,29 +359,35 @@ edge_t molt_insert_edges(raft::handle_t const& handle,
   rmm::device_uvector<molt_unit_t> root0(n_src, handle.get_stream());
   auto const stride = static_cast<molt_unit_t>(geometry::class_units(cls2));
   {
-    auto const u0 = static_cast<molt_unit_t>(geometry::class_units(0));
-    auto const u1 = static_cast<molt_unit_t>(geometry::class_units(1));
-    auto const b0 = base_c[0];
-    auto const b1 = base_c[1];
-    auto const b2 = base_c[cls2];
-    auto* p0      = off_c[0].data();
-    auto* p1      = off_c[1].data();
-    auto* p2      = off_c[cls2].data();
+    // NOTE 2026-10-02: one POD and one loop, where this was eight captures and
+    // two hand-written class tests. Same arithmetic per class as before:
+    // base + one block's units * this source's rank in the class.
+    // ORIGINAL: u0/u1, b0/b1/b2, p0/p1/p2, and
+    //   if (molt_takes_small_leaf(r, 0u)) return b0 + u0 * p0[s];
+    //   if (molt_takes_small_leaf(r, 1u)) return b1 + u1 * p1[s];
+    //   return b2 + stride * p2[s];
+    detail::molt_class_bases_t cb{};
+    for (uint32_t c = 0; c < molt_num_size_classes; ++c) {
+      cb.off[c]   = off_c[c].data();
+      cb.base[c]  = base_c[c];
+      cb.units[c] = static_cast<molt_unit_t>(geometry::class_units(c));
+    }
+    auto const b2     = base_c[cls2];
     auto const* r_ptr = recs.data();
     thrust::transform(handle.get_thrust_policy(),
                       thrust::make_counting_iterator(uint32_t{0}),
                       thrust::make_counting_iterator(static_cast<uint32_t>(n_src)),
                       leaf0.begin(),
-                      [p0, p1, p2, b0, b1, b2, u0, u1, stride, r_ptr] __device__(
-                        uint32_t s) -> molt_unit_t {
+                      [cb, cls2, stride, r_ptr] __device__(uint32_t s) -> molt_unit_t {
                         auto const& r = r_ptr[s];
-                        if (detail::molt_takes_small_leaf(r, 0u)) {
-                          return b0 + u0 * static_cast<molt_unit_t>(p0[s]);
+                        for (uint32_t c = 0; c < cls2; ++c) {
+                          if (detail::molt_takes_small_leaf(r, c)) {
+                            return cb.base[c] +
+                                   cb.units[c] * static_cast<molt_unit_t>(cb.off[c][s]);
+                          }
                         }
-                        if (detail::molt_takes_small_leaf(r, 1u)) {
-                          return b1 + u1 * static_cast<molt_unit_t>(p1[s]);
-                        }
-                        return b2 + stride * static_cast<molt_unit_t>(p2[s]);
+                        return cb.base[cls2] +
+                               stride * static_cast<molt_unit_t>(cb.off[cls2][s]);
                       });
     thrust::transform(handle.get_thrust_policy(),
                       root_off.begin(),

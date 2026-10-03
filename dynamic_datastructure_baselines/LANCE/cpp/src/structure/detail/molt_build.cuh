@@ -55,6 +55,7 @@
 #include <limits>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace cugraph {
 namespace detail {
@@ -122,11 +123,17 @@ struct molt_class_block_count_t {
 // class. Both are molt_unit_t and neither narrows: a unit index counts BLOCKS,
 // and decayed fill can push the block count above the edge count, so edge_t is
 // the wrong width here even though it was the right one for the shape (A3).
+// NOTE 2026-10-02: one array of spans indexed by class, where this was three
+// named spans and a chain of ternaries. The chain also had a latent property
+// worth not keeping: it treated every class above 1 as class 2, so a fourth
+// class would have been read out of the wrong array rather than caught.
+// ORIGINAL:
+//   raft::device_span<edge_t const> rank_class_0, rank_class_1, rank_class_2;
+//   auto const rank = (c == 0) ? rank_class_0[v] : ((c == 1) ? rank_class_1[v]
+//                                                            : rank_class_2[v]);
 template <typename vertex_t, typename edge_t>
 struct molt_unit_pair_t {
-  raft::device_span<edge_t const> rank_class_0{};
-  raft::device_span<edge_t const> rank_class_1{};
-  raft::device_span<edge_t const> rank_class_2{};
+  raft::device_span<edge_t const> rank_class[molt_num_size_classes]{};
   raft::device_span<edge_t const> rank_internal{};
   raft::device_span<uint8_t const> size_class{};
   molt_class_layout_t layout{};
@@ -134,7 +141,7 @@ struct molt_unit_pair_t {
   __device__ thrust::tuple<molt_unit_t, molt_unit_t> operator()(vertex_t v) const
   {
     auto const c    = static_cast<uint32_t>(size_class[v]);
-    auto const rank = (c == 0) ? rank_class_0[v] : ((c == 1) ? rank_class_1[v] : rank_class_2[v]);
+    auto const rank = rank_class[c][v];
 
     return thrust::make_tuple(
       molt_leaf_unit<vertex_t, edge_t>(c, static_cast<molt_unit_t>(rank)),
@@ -738,21 +745,26 @@ std::tuple<rmm::device_uvector<molt_descriptor_t>, molt_pool_t<vertex_t, edge_t>
   //    leaf_count_t uses, and it saves a separate reduction per class.
   auto const scan_last = thrust::make_counting_iterator(num_vertices + 1);
 
-  rmm::device_uvector<edge_t> rank_class_0(num_majors + 1, handle.get_stream());
-  rmm::device_uvector<edge_t> rank_class_1(num_majors + 1, handle.get_stream());
-  rmm::device_uvector<edge_t> rank_class_2(num_majors + 1, handle.get_stream());
+  // NOTE 2026-10-02: one vector of scans rather than three named ones and a
+  // pointer table over them. The loop below was already written over
+  // molt_num_size_classes; only the declarations counted the ladder.
+  // ORIGINAL: rank_class_0 / rank_class_1 / rank_class_2, and
+  //   rmm::device_uvector<edge_t>* const ranks[...] = {&rank_class_0, ...};
+  std::vector<rmm::device_uvector<edge_t>> rank_class;
+  rank_class.reserve(molt_num_size_classes);
+  for (uint32_t c = 0; c < molt_num_size_classes; ++c) {
+    rank_class.emplace_back(num_majors + 1, handle.get_stream());
+  }
+
   rmm::device_uvector<edge_t> rank_internal(num_majors + 1, handle.get_stream());
   rmm::device_uvector<edge_t> leaf_offsets(num_majors + 1, handle.get_stream());
-
-  rmm::device_uvector<edge_t>* const ranks[molt_num_size_classes] = {
-    &rank_class_0, &rank_class_1, &rank_class_2};
 
   for (uint32_t c = 0; c < molt_num_size_classes; ++c) {
     thrust::transform_exclusive_scan(
       handle.get_thrust_policy(),
       thrust::make_counting_iterator(vertex_t{0}),
       scan_last,
-      ranks[c]->begin(),
+      rank_class[c].begin(),
       molt_class_block_count_t<vertex_t, edge_t>{num_leaves_view, size_class_view, num_vertices, c},
       edge_t{0},
       thrust::plus<edge_t>{});
@@ -773,22 +785,33 @@ std::tuple<rmm::device_uvector<molt_descriptor_t>, molt_pool_t<vertex_t, edge_t>
                          leaf_offsets.begin(),
                          edge_t{0});
 
-  // 3. the class layout, which needs the four totals on the HOST because they
-  //    are allocation sizes. The one unavoidable synchronisation in the build,
+  // 3. the class layout, which needs the totals on the HOST because they are
+  //    allocation sizes. The one unavoidable synchronisation in the build,
   //    and the same one expand_sparse_offsets() performs for the same reason
   //    (misc_utils.cuh:103). Batched into a single copy so it costs one bubble
-  //    rather than four.
-  edge_t totals[4]{};
-  raft::update_host(&totals[0], rank_class_2.data() + num_majors, 1, handle.get_stream());
-  raft::update_host(&totals[1], rank_internal.data() + num_majors, 1, handle.get_stream());
-  raft::update_host(&totals[2], rank_class_1.data() + num_majors, 1, handle.get_stream());
-  raft::update_host(&totals[3], rank_class_0.data() + num_majors, 1, handle.get_stream());
+  //    rather than one per class.
+  //
+  // NOTE 2026-10-02: totals indexed BY CLASS, with the internal-node total
+  // last, which is what molt_class_layout now takes. The old order was
+  // (128 B, internal, 64 B, 32 B), a positional convention that had to be
+  // read off the call to be understood and could not express a fourth class.
+  // ORIGINAL: edge_t totals[4], filled from rank_class_2 / rank_internal /
+  // rank_class_1 / rank_class_0 in that order.
+  edge_t totals[molt_num_size_classes]{};
+  edge_t total_internal{};
+  for (uint32_t c = 0; c < molt_num_size_classes; ++c) {
+    raft::update_host(&totals[c], rank_class[c].data() + num_majors, 1, handle.get_stream());
+  }
+  raft::update_host(&total_internal, rank_internal.data() + num_majors, 1, handle.get_stream());
   handle.sync_stream();
 
-  auto const layout = molt_class_layout<vertex_t, edge_t>(static_cast<molt_unit_t>(totals[0]),
-                                                          static_cast<molt_unit_t>(totals[1]),
-                                                          static_cast<molt_unit_t>(totals[2]),
-                                                          static_cast<molt_unit_t>(totals[3]));
+  molt_unit_t leaves_by_class[molt_num_size_classes]{};
+  for (uint32_t c = 0; c < molt_num_size_classes; ++c) {
+    leaves_by_class[c] = static_cast<molt_unit_t>(totals[c]);
+  }
+
+  auto const layout = molt_class_layout<vertex_t, edge_t>(
+    leaves_by_class, static_cast<molt_unit_t>(total_internal));
 
   // The allocator's one runtime obligation: a unit index is stored in an index
   // node's child field and in a descriptor's root field, and the narrower of the
@@ -807,25 +830,30 @@ std::tuple<rmm::device_uvector<molt_descriptor_t>, molt_pool_t<vertex_t, edge_t>
   rmm::device_uvector<molt_unit_t> leaf_unit(num_majors, handle.get_stream());
   rmm::device_uvector<molt_unit_t> internal_unit(num_majors, handle.get_stream());
 
-  thrust::transform(
-    handle.get_thrust_policy(),
-    thrust::make_counting_iterator(vertex_t{0}),
-    thrust::make_counting_iterator(num_vertices),
-    thrust::make_zip_iterator(leaf_unit.begin(), internal_unit.begin()),
-    molt_unit_pair_t<vertex_t, edge_t>{
-      raft::device_span<edge_t const>(rank_class_0.data(), rank_class_0.size()),
-      raft::device_span<edge_t const>(rank_class_1.data(), rank_class_1.size()),
-      raft::device_span<edge_t const>(rank_class_2.data(), rank_class_2.size()),
-      raft::device_span<edge_t const>(rank_internal.data(), rank_internal.size()),
-      size_class_view,
-      layout});
+  // NOTE 2026-10-02: the functor is filled field by field rather than built
+  // from a positional brace list, because its class spans are now an array and
+  // a nested brace list would have to name exactly as many elements as the
+  // ladder has. ORIGINAL: three spans passed positionally.
+  molt_unit_pair_t<vertex_t, edge_t> unit_pair{};
+  for (uint32_t c = 0; c < molt_num_size_classes; ++c) {
+    unit_pair.rank_class[c] =
+      raft::device_span<edge_t const>(rank_class[c].data(), rank_class[c].size());
+  }
+  unit_pair.rank_internal =
+    raft::device_span<edge_t const>(rank_internal.data(), rank_internal.size());
+  unit_pair.size_class = size_class_view;
+  unit_pair.layout     = layout;
 
-  rank_class_0.resize(0, handle.get_stream());
-  rank_class_0.shrink_to_fit(handle.get_stream());
-  rank_class_1.resize(0, handle.get_stream());
-  rank_class_1.shrink_to_fit(handle.get_stream());
-  rank_class_2.resize(0, handle.get_stream());
-  rank_class_2.shrink_to_fit(handle.get_stream());
+  thrust::transform(handle.get_thrust_policy(),
+                    thrust::make_counting_iterator(vertex_t{0}),
+                    thrust::make_counting_iterator(num_vertices),
+                    thrust::make_zip_iterator(leaf_unit.begin(), internal_unit.begin()),
+                    unit_pair);
+
+  for (uint32_t c = 0; c < molt_num_size_classes; ++c) {
+    rank_class[c].resize(0, handle.get_stream());
+    rank_class[c].shrink_to_fit(handle.get_stream());
+  }
 
   raft::device_span<molt_unit_t const> leaf_unit_view(leaf_unit.data(), leaf_unit.size());
   raft::device_span<molt_unit_t const> internal_unit_view(internal_unit.data(),

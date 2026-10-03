@@ -69,12 +69,16 @@ LOGS="${HERE}/logs"
 # root. One deeper than the deletion study, which sits directly under
 # figure_script.
 BUILD="$(cd "${HERE}/../../.." && pwd)/dynamic_datastructure_baselines/LANCE/cpp/build"
-CONTAINER="${LANCE_CONTAINER:-}"
-if [ -z "${CONTAINER}" ]; then
-  echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
-  echo "  export LANCE_CONTAINER=my-container" >&2
-  exit 2
-fi
+# NOTE 2026-10-02: the container falls back to a default instead of refusing
+# to start, so that the common case needs no exports. LANCE_CONTAINER still
+# overrides it, as LANCE_CONDA_ENV overrides the env. ORIGINAL:
+#   CONTAINER="${LANCE_CONTAINER:-}"
+#   if [ -z "${CONTAINER}" ]; then
+#     echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
+#     echo "  export LANCE_CONTAINER=my-container" >&2
+#     exit 2
+#   fi
+CONTAINER="${LANCE_CONTAINER:-lucid_burnell}"
 CONDA_ENV="${LANCE_CONDA_ENV:-ppopp-dynamic-graph}"
 
 SCALES="24 25"
@@ -92,6 +96,8 @@ FUSES="1"
 WINDOWS="10"
 EDGE_FACTOR=16
 ONLY=""
+# NOTE 2026-10-02: CAP is now a 1 hr TOTAL wall-clock budget PER BASELINE
+# (ORIGINAL was a per-cell timeout). See run_group for the deadline logic.
 CAP=3600
 # Real-world graphs, off unless --graphs points at a directory. The base is
 # the whole file and the arrival stream is generated from its degree
@@ -116,7 +122,7 @@ arrival_flags() {
 # uses. One row per window and one probe mode, as in the deletion study:
 # molt_lookup_mode_t is three trades and all three are worth measuring on a
 # lookup, but the delete has one kernel per path and no such choice.
-LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool"
+LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool"
 
 # Four devices, two baselines each except Gunrock, which runs alone because
 # its slab pool is allocated eagerly at 8 GiB and would crowd a neighbour.
@@ -190,6 +196,9 @@ while [ $# -gt 0 ]; do
     --windows)  WINDOWS="$2"; shift 2 ;;
     --edge_factor) EDGE_FACTOR="$2"; shift 2 ;;
     --only)     ONLY="$2"; shift 2 ;;
+    # NOTE 2026-10-02: the first device of the --only spread. Ignored without
+    # --only, since the groups own fixed devices.
+    --device)   START_DEV="$2"; shift 2 ;;
     --cap)      CAP="$2"; shift 2 ;;
     --graphs)   GRAPH_DIR="$2"; shift 2 ;;
     # Consumed in the first pass above; accepted here so it is not an error.
@@ -217,13 +226,19 @@ if [ -z "${TARGETS// /}" ]; then
   exit 2
 fi
 
-docker exec -e CUDA_VISIBLE_DEVICES=0 "${CONTAINER}" bash -lc "
-  source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
-  cd ${BUILD}
-  cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON > /dev/null
-  ninja -j32 MOLT_UPDATE_BENCH HORNET_UPDATE_BENCH CUSTINGER_UPDATE_BENCH \
-             FAIMGRAPH_UPDATE_BENCH GUNROCK_BIGPOOL_UPDATE_BENCH \
-             GPMA_UPDATE_BENCH LPMA_UPDATE_BENCH" || exit 1
+# NOTE 2026-10-02: the build step removed. This script was the only runner
+# that compiled its own targets; run_insertion.sh and the rest assume the tree
+# is already built and measure what is there. Rebuilding here is not free
+# either, since a touched header under src/ invalidates libcugraph and the
+# sweep then waits on a full library rebuild before its first measurement.
+# Build the tree yourself, once, and run the sweeps against it. ORIGINAL:
+#   docker exec -e CUDA_VISIBLE_DEVICES=0 "${CONTAINER}" bash -lc "
+#     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
+#     cd ${BUILD}
+#     cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON > /dev/null
+#     ninja -j32 MOLT_UPDATE_BENCH HORNET_UPDATE_BENCH CUSTINGER_UPDATE_BENCH \
+#                FAIMGRAPH_UPDATE_BENCH GUNROCK_BIGPOOL_UPDATE_BENCH \
+#                GPMA_UPDATE_BENCH LPMA_UPDATE_BENCH" || exit 1
 
 # Gunrock's slab pool is a compile-time template argument, so its size cannot
 # be a flag. It runs on GUNROCK_BIGPOOL_UPDATE_BENCH, built with
@@ -238,14 +253,24 @@ gunrock_bin() { echo "GUNROCK_BIGPOOL_UPDATE_BENCH"; }
 # per-window structure cannot absorb it, because the ramp is per device and
 # not per structure. So one short real workload is run on the device first,
 # at a scale small enough to cost seconds, and its output is discarded.
+# NOTE 2026-10-02: the warm-up now runs the baseline's OWN binary, not MOLT's
+# for everyone. Running MOLT_UPDATE_BENCH to warm another baseline warmed the
+# device clocks but not that baseline's CUDA context, kernel load and
+# first-touch, so its first (smallest) cell still paid a cold start. Warming
+# each baseline with its own binary removes that artifact. ORIGINAL ran
+# ./MOLT_UPDATE_BENCH here unconditionally with ${LANCE_FLAGS}.
 warm_up() {
-  local dev="$1"
+  local dev="$1"; local b="$2"
+  local bin extra=""
+  if [ "${b}" = "MOLT" ]; then bin="MOLT_UPDATE_BENCH"; extra="${LANCE_FLAGS}"
+  elif [ "${b}" = "GUNROCK" ]; then bin="$(gunrock_bin)"
+  else bin="${b}_UPDATE_BENCH"; fi
   docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
     cd ${BUILD}
     export LD_PRELOAD=${BUILD}/libcugraph.so
-    timeout 300 ./MOLT_UPDATE_BENCH --rmat_scale 20 --rmat_edge_factor 16 \
-      --pcts 1 --windows 2 ${LANCE_FLAGS}" > /dev/null 2>&1
+    timeout 300 ./${bin} --rmat_scale 20 --rmat_edge_factor 16 \
+      --pcts 1 --windows 2 ${extra}" > /dev/null 2>&1
 }
 
 run_group() {
@@ -259,8 +284,14 @@ run_group() {
     fi
 
     # Per baseline, not per group: a baseline that follows a long-running one
-    # starts on a device whose clocks have already dropped back.
-    warm_up "${dev}"
+    # starts on a device whose clocks have already dropped back. Warmed with the
+    # baseline's own binary so its context and kernels are hot, not just clocks.
+    warm_up "${dev}" "${b}"
+
+    # NOTE 2026-10-02: one 1 hr wall-clock budget per baseline (CAP). Each cell
+    # runs under `timeout <remaining>`; once the hour is gone the baseline's
+    # remaining cells are skipped rather than started.
+    local __deadline=$(( $(date +%s) + CAP ))
 
     for t in ${TARGETS}; do
       # One token, two shapes: R-MAT takes a scale and an edge factor, a file
@@ -291,6 +322,12 @@ run_group() {
               case " GPMA LPMA " in *" ${b} "*) ;; *) continue ;; esac
             fi
 
+            local __rem=$(( __deadline - $(date +%s) ))
+            if [ ${__rem} -le 0 ]; then
+              echo "${b} ${tag} p${p} w${nw} ${a}/fuse${fu} SKIPPED (1h total budget spent)"
+              continue
+            fi
+
             local af; af="$(arrival_flags "${a}")"
             local log="${LOGS}/figure${FIGURE:-x}_${b}_${tag}_p${p}_w${nw}_${a}_fuse${fu}_${STAMP}.log"
             {
@@ -305,7 +342,7 @@ run_group() {
                 source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
                 cd ${BUILD}
                 export LD_PRELOAD=${BUILD}/libcugraph.so
-                timeout ${CAP} ./MOLT_UPDATE_BENCH ${common} ${LANCE_FLAGS}" \
+                timeout ${__rem} ./MOLT_UPDATE_BENCH ${common} ${LANCE_FLAGS}" \
                 >> "${log}" 2>&1
             else
               bin="${b}_UPDATE_BENCH"
@@ -313,7 +350,7 @@ run_group() {
               docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
                 source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
                 cd ${BUILD}
-                timeout ${CAP} ./${bin} ${common}" >> "${log}" 2>&1
+                timeout ${__rem} ./${bin} ${common}" >> "${log}" 2>&1
             fi
             echo "# exit=$? lines=$(grep -c '^UPDATE' "${log}")" >> "${log}"
             echo "${b} ${tag} p${p} w${nw} ${a}/fuse${fu} done," \
@@ -326,8 +363,32 @@ run_group() {
   done
 }
 
-run_group 0 ${GROUP0} &
-run_group 1 ${GROUP1} &
-run_group 2 ${GROUP2} &
-run_group 3 ${GROUP3} &
+# NOTE 2026-10-02: --only now spreads instead of serialising. The four groups
+# above pair baselines so that a FULL sweep fits on four devices, and they are
+# unchanged and still the default. But a sweep narrowed to a subset inherited
+# that pairing, so `--only "MOLT HORNET"` ran two baselines one after the other
+# on device 0 while five devices sat idle. When a subset is named it gets one
+# device each instead, which keeps the only property that mattered -- no two
+# baselines on a device at once -- and finishes in the time of the slowest one.
+# ORIGINAL: the four lines below ran unconditionally.
+if [ -n "${ONLY}" ]; then
+  # NOTE 2026-10-02: --device is where the spread starts, so that a second
+  # invocation can be put on free devices while a first is still running.
+  # Without it two separate `--only MOLT` and `--only HORNET` calls would both
+  # land on device 0 and measure each other's interference.
+  _d="${START_DEV:-0}"
+  for _b in ${ONLY}; do
+    if [ -z "${GPU[${_b}]+x}" ]; then
+      echo "unknown baseline in --only: ${_b}" >&2
+      exit 2
+    fi
+    run_group "${_d}" "${_b}" &
+    _d=$((_d + 1))
+  done
+else
+  run_group 0 ${GROUP0} &
+  run_group 1 ${GROUP1} &
+  run_group 2 ${GROUP2} &
+  run_group 3 ${GROUP3} &
+fi
 wait

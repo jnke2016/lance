@@ -286,6 +286,7 @@ int main(int argc, char** argv)
 
       auto const before_live = live_edges();
 
+
       auto const d0 = std::chrono::steady_clock::now();
       UpdatePtr dptr(static_cast<degree_t>(n_del), d_ps, d_pv);
       Update dupd(dptr);

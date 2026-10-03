@@ -51,8 +51,10 @@ I2   --stream_order bursty --stream_shape alternating --stream_hot 3 --batch_gam
 ```
 
 LANCE additionally runs behind `--inline_low_degree 1 --partition 1
---iceberg 1 --sector 1 --rmm_pool`, which the script holds and which is not
-optional.
+--iceberg 1 --sector 1 --deep_levels 1 --rmm_pool`, which the script holds and
+which is not optional. `--deep_levels 1` is what lets a hub carry more than
+eleven levels at this scale; without it the sliding window aborts once a hub
+grows past what the descriptor's height field encodes inline.
 
 **Plotted from** `update_ms` off the `UPDATE` rows, with `fused` and
 `mechanism` saying which case a baseline is in so the two are never averaged
@@ -287,12 +289,25 @@ six windows, I1 produced 1,067,900 / 1,069,598 / 1,067,747 / 1,068,770 /
 
 ## Reproducing it
 
+Build the tree first. NOTE 2026-10-02: this runner used to compile its own
+seven targets and was the only one that did. It no longer builds anything,
+because a touched header under `src/` invalidates `libcugraph` and the sweep
+then spent its first half hour linking a library instead of measuring.
+
+```bash
+cd dynamic_datastructure_baselines/LANCE
+./build.sh libcugraph
+```
+
+Then:
+
 ```bash
 cd figure_script/update/update_sliding_window
-export LANCE_CONTAINER=<your container>
+export LANCE_CONTAINER=<your container>   # optional; overrides the default
 ./run_update.sh --figure 2                 # exactly Figure 2, both arrivals
 ./run_update.sh --figure 2 --windows 50    # one slide size out of the three
 ./run_update.sh --figure 2 --scales 22     # the preset, narrowed
+./run_update.sh --figure 2 --only "MOLT HORNET" --scales 22
 ./run_update.sh                            # the full grid
 ./run_update.sh --scales 25
 ./run_update.sh --pcts "10 40 80 100"
@@ -302,14 +317,32 @@ export LANCE_CONTAINER=<your container>
 ./run_update.sh --graphs <datasets dir>    # R-MAT, then every file
 ```
 
-Four devices, two baselines each except Gunrock, which runs alone because its
-slab pool is allocated eagerly at 8 GiB. Same map as the lookup and deletion
-studies, so the `insert_ms` columns of all three are comparable.
+### Which GPU runs what
+
+With no `--only` the sweep runs four groups at once, one group per device, and
+the baselines inside a group run one after another so that no two of them ever
+share a device. Gunrock is alone in its group because its slab pool is
+allocated eagerly at 8 GiB:
+
+| device | baselines |
+|---|---|
+| 0 | `MOLT` `HORNET` |
+| 1 | `GPMA` `LPMA` |
+| 2 | `CUSTINGER` `FAIMGRAPH` |
+| 3 | `GUNROCK` |
+
+Same map as the lookup and deletion studies, so the `insert_ms` columns of all
+three are comparable.
+
+`--only` overrides the grouping and spreads instead: the first named baseline
+gets device 0, the second device 1, and so on, so `--only "MOLT HORNET"` runs
+both at the same time rather than serialising them on device 0. A name that is
+not in the table above is refused rather than silently skipped.
 
 Every LANCE run goes through
 
 ```
-LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool"
+LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool"
 ```
 
 and a timing taken without them is void. The flags are echoed

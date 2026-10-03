@@ -32,9 +32,23 @@ set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOGS="${HERE}/logs"
-BUILD=/raid/jnke/time-series/dynamic_graphs/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
-CONTAINER=lucid_burnell
-CONDA_ENV=ppopp-dynamic-graph
+# NOTE 2026-10-02: the build path is derived and the container is read from the
+# environment, as in every other runner. A hard-coded absolute path and a
+# machine-local container name are not something to commit. ORIGINAL:
+#   BUILD=<absolute path to>/dynamic_datastructure_baselines/LANCE/cpp/build
+#   CONTAINER=<the container name>
+BUILD="$(cd "${HERE}/../../.." && pwd)/dynamic_datastructure_baselines/LANCE/cpp/build"
+# NOTE 2026-10-02: the container falls back to a default instead of refusing
+# to start, so that the common case needs no exports. LANCE_CONTAINER still
+# overrides it, as LANCE_CONDA_ENV overrides the env. ORIGINAL:
+#   CONTAINER="${LANCE_CONTAINER:-}"
+#   if [ -z "${CONTAINER}" ]; then
+#     echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
+#     echo "  export LANCE_CONTAINER=my-container" >&2
+#     exit 2
+#   fi
+CONTAINER="${LANCE_CONTAINER:-lucid_burnell}"
+CONDA_ENV="${LANCE_CONDA_ENV:-ppopp-dynamic-graph}"
 
 SCALES="24 25"
 PCTS="0.1 1 10 40 80"
@@ -58,6 +72,10 @@ STREAM_SHAPE=monotone
 BATCH_GAMMA=1
 ONLY=""
 VERIFY=""
+# NOTE 2026-10-02: CAP is now a 1 hr TOTAL budget PER BASELINE, not per cell. A
+# baseline's cells share one hour of wall clock; once it is spent the rest are
+# skipped. ORIGINAL: CAP was the per-cell timeout, so a figure could run for
+# (number of cells) x 1 hr. --cap still overrides it.
 CAP=3600
 
 # THE MIXED BATCH. Empty means the scan is of the whole graph, which is every
@@ -142,7 +160,16 @@ apply_figure() {
       PCTS="0.1 1 10"
       WINDOWS=10
       ARRIVALS="I1 I2"
-      RATIOS="25 50 75"
+      # NOTE 2026-10-02: 0 prepended so the figure also runs the WHOLE-GRAPH
+      # scan -- every vertex's full neighborhood -- which is the direct
+      # realization of the paper's Scan primitive (one full forAllEdges pass),
+      # and the contiguous-streaming case that is not penalised by the random
+      # scatter a sampled ratio draws. r=0 means no --scan_ratio (the run_group
+      # loop below already maps it to the whole-graph command line); its cells
+      # carry no _r suffix. The 25/50/75 mixed-batch ladder is kept as the
+      # random-query workload so both numbers are on the record. ORIGINAL:
+      #   RATIOS="25 50 75"
+      RATIOS="0 25 50 75"
       ;;
     *) echo "unknown figure: $1; this script serves Figure 3 only" >&2; exit 2 ;;
   esac
@@ -175,14 +202,26 @@ GROUP5="HORNET"
 # creation and a GPU still at idle clocks; the old logs show it as Hornet's
 # first index at 8.0 ms against 0.9 ms for every window after. This is a small
 # throwaway run on the target device, not part of any measurement.
+# NOTE 2026-10-02: the warm-up now runs the baseline's OWN binary, not MOLT's
+# for everyone. The old warm-up ran MOLT_SCAN_BENCH on the device regardless of
+# which baseline was about to run, so it warmed the device clocks but not the
+# other baseline's CUDA context, kernel load and first-touch; that baseline's
+# first (smallest) cell still paid its own cold start, which showed up as an
+# s22/0.1% outlier where a cold Hornet looked slower than LANCE. Warming each
+# baseline with its own binary removes it. ORIGINAL ran ./MOLT_SCAN_BENCH here
+# unconditionally with ${LANCE_FLAGS}.
 warm_gpu() {
-  local dev="$1"
+  local dev="$1"; local b="$2"
+  local bin extra=""
+  if [ "${b}" = "MOLT" ]; then bin="MOLT_SCAN_BENCH"; extra="${LANCE_FLAGS}"
+  elif [ "${b}" = "GUNROCK" ]; then bin="${GUNROCK_BIN}"
+  else bin="${b}_SCAN_BENCH"; fi
   docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
     cd ${BUILD}
     export LD_PRELOAD=${BUILD}/libcugraph.so
-    timeout 300 ./MOLT_SCAN_BENCH --rmat_scale 20 --rmat_edge_factor 16 \
-      --pcts 0.1 --windows 2 ${LANCE_FLAGS}" > /dev/null 2>&1
+    timeout 300 ./${bin} --rmat_scale 20 --rmat_edge_factor 16 \
+      --pcts 0.1 --windows 2 ${extra}" > /dev/null 2>&1
 }
 
 while [ $# -gt 0 ]; do
@@ -248,15 +287,19 @@ if [ -z "${TARGETS// /}" ]; then
   exit 2
 fi
 
-# The binaries. Built here rather than assumed, for the same reason the other
-# two studies build: a stale binary is indistinguishable from a result.
-docker exec -e CUDA_VISIBLE_DEVICES=0 "${CONTAINER}" bash -lc "
-  source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
-  cd ${BUILD}
-  cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON > /dev/null
-  ninja -j32 MOLT_SCAN_BENCH HORNET_SCAN_BENCH CUSTINGER_SCAN_BENCH \
-             FAIMGRAPH_SCAN_BENCH GUNROCK_SCAN_BENCH GUNROCK_BIGPOOL_SCAN_BENCH \
-             GPMA_SCAN_BENCH LPMA_SCAN_BENCH" || exit 1
+# NOTE 2026-10-02: the build step removed, as in every other runner. A runner
+# measures what is on disk; it does not decide when to compile. Building here
+# is also not free, since a touched header under src/ invalidates libcugraph
+# and the sweep then waits on a full library rebuild before its first
+# measurement. Build the tree yourself with ./build.sh libcugraph, once, and
+# run the sweeps against it. ORIGINAL:
+#   docker exec -e CUDA_VISIBLE_DEVICES=0 "${CONTAINER}" bash -lc "
+#     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
+#     cd ${BUILD}
+#     cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON > /dev/null
+#     ninja -j32 MOLT_SCAN_BENCH HORNET_SCAN_BENCH CUSTINGER_SCAN_BENCH \
+#                FAIMGRAPH_SCAN_BENCH GUNROCK_SCAN_BENCH GUNROCK_BIGPOOL_SCAN_BENCH \
+#                GPMA_SCAN_BENCH LPMA_SCAN_BENCH" || exit 1
 
 # GUNROCK ALWAYS RUNS ON THE LARGER SLAB POOL, at every scale, so all of its
 # rows come from one build. SlabHash sizes one eager pool for every overflow
@@ -273,11 +316,22 @@ GUNROCK_BIN=GUNROCK_BIGPOOL_SCAN_BENCH
 run_group() {
   local dev="$1"; shift
   local baselines="$*"
-  # Only if this group has something to run, so --only does not warm six idle
-  # devices.
+  # Warm each baseline that will actually run on this device, with its OWN
+  # binary, before any measured cell. --only still filters by substring so it
+  # can name a LIST and not just one baseline (the exact compare skipped every
+  # group when --only named more than one, e.g. `--only "MOLT HORNET"`).
   for b in ${baselines}; do
-    if [ -z "${ONLY}" ] || [ "${ONLY}" = "${b}" ]; then warm_gpu "${dev}"; break; fi
+    if [ -n "${ONLY}" ]; then
+      case " ${ONLY} " in *" ${b} "*) ;; *) continue ;; esac
+    fi
+    warm_gpu "${dev}" "${b}"
   done
+  # NOTE 2026-10-02: one 1 hr wall-clock budget per baseline. Each cell runs under
+  # `timeout <remaining>`, and once a baseline's hour is gone its remaining cells
+  # are skipped rather than started.
+  local -A __deadline
+  local __b
+  for __b in ${baselines}; do __deadline[${__b}]=$(( $(date +%s) + CAP )); done
   for t in ${TARGETS}; do
     # One token, two shapes. R-MAT takes a scale and an edge factor; a file
     # takes a path and the hold-out that supplies its batch. The tag is what
@@ -298,7 +352,13 @@ run_group() {
     esac
 
     for b in ${baselines}; do
-      [ -n "${ONLY}" ] && [ "${ONLY}" != "${b}" ] && continue
+      # NOTE 2026-10-02: substring match so --only takes a LIST; the exact
+      # compare skipped everything when --only named more than one baseline.
+      # Same test as run_update.sh. ORIGINAL:
+      #   [ -n "${ONLY}" ] && [ "${ONLY}" != "${b}" ] && continue
+      if [ -n "${ONLY}" ]; then
+        case " ${ONLY} " in *" ${b} "*) ;; *) continue ;; esac
+      fi
       # RAW means the four stream flags as given, which is how this script
       # behaved before --figure; 0 means the scan is of the whole graph, which
       # is how it behaved before --ratios. Both keep the old command lines
@@ -306,6 +366,11 @@ run_group() {
       for p in ${PCTS}; do
        for a in ${ARRIVALS:-RAW}; do
         for r in ${RATIOS:-0}; do
+      local __rem=$(( ${__deadline[$b]} - $(date +%s) ))
+      if [ ${__rem} -le 0 ]; then
+        echo "${b} ${tag} p${p} ${a}/r${r} SKIPPED (1h total budget spent)"
+        continue
+      fi
       local af rf cell
       if [ "${a}" = "RAW" ]; then af="$(stream_args)"; else af="$(arrival_flags "${a}")"; fi
       if [ "${r}" = "0" ]; then rf=""; else rf="--scan_ratio ${r}"; fi
@@ -322,7 +387,7 @@ run_group() {
           source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
           cd ${BUILD}
           export LD_PRELOAD=${BUILD}/libcugraph.so
-          timeout ${CAP} ./MOLT_SCAN_BENCH ${graph_args} \
+          timeout ${__rem} ./MOLT_SCAN_BENCH ${graph_args} \
             --pcts \"${p}\" --windows ${WINDOWS} ${af} ${rf} ${LANCE_FLAGS} ${VERIFY}" >> "${log}" 2>&1
       else
         local bin="${b}_SCAN_BENCH"
@@ -331,7 +396,7 @@ run_group() {
         docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
           source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
           cd ${BUILD}
-          timeout ${CAP} ./${bin} ${graph_args} \
+          timeout ${__rem} ./${bin} ${graph_args} \
             --pcts \"${p}\" --windows ${WINDOWS} ${af} ${rf} ${VERIFY}" >> "${log}" 2>&1
       fi
       echo "# exit=$? lines=$(grep -c '^SCAN' "${log}")" >> "${log}"
@@ -343,12 +408,39 @@ run_group() {
   done
 }
 
+# NOTE 2026-10-02: --only spreads instead of serialising. The groups above
+# are unchanged and still the default. A sweep narrowed to a subset used to
+# inherit the grouping, so `--only "GPMA LPMA"` ran them one after the other
+# on device 0 while five devices sat idle. A named subset now gets a device
+# each, which keeps the only property that mattered: no two baselines on a
+# device at once. ORIGINAL: the six lines below ran unconditionally.
+if [ -n "${ONLY}" ]; then
+  # NOTE 2026-10-02: ONLY_DEVICES lets the caller pin the --only spread to an
+  # explicit, space-separated device list, so a subset can avoid GPUs that are
+  # already busy with another run. Without it the spread keeps its old behaviour
+  # of one device per baseline starting at 0. Example:
+  #   ONLY_DEVICES="1 3" ./run_scan.sh --figure 3 --only "GPMA LPMA"
+  _devs=(${ONLY_DEVICES:-})
+  _d=0
+  _i=0
+  for _b in ${ONLY}; do
+    if [ -z "${GPU[${_b}]+x}" ]; then
+      echo "unknown baseline in --only: ${_b}" >&2
+      exit 2
+    fi
+    if [ "${#_devs[@]}" -gt 0 ]; then dev="${_devs[$_i]}"; else dev="${_d}"; fi
+    run_group "${dev}" "${_b}" &
+    _d=$((_d + 1))
+    _i=$((_i + 1))
+  done
+else
 run_group 0 ${GROUP0} &
 run_group 1 ${GROUP1} &
 run_group 2 ${GROUP2} &
 run_group 3 ${GROUP3} &
 run_group 4 ${GROUP4} &
 run_group 5 ${GROUP5} &
+fi
 wait
 
 python3 "${HERE}/collect.py"

@@ -314,19 +314,49 @@ the ones left holding a shrinking set of busier majors.
 
 ## Running it
 
+Build the tree first. NOTE 2026-10-02: the runner used to compile its seven
+targets and no longer does. It measures what is on disk, so that a sweep
+cannot quietly become a build:
+
 ```
-export LANCE_CONTAINER=<your container name>
+cd dynamic_datastructure_baselines/LANCE
+./build.sh libcugraph
+```
+
+Then:
+
+```
+export LANCE_CONTAINER=<your container>   # optional; overrides the default
 ./run_deletion.sh                                  # scales 24 and 25, full grid
 ./run_deletion.sh --scales 24 --pcts "1 10"
 ./run_deletion.sh --froms batch --mixes hits --lags 1
 ./run_deletion.sh --lags "0 1"                     # hot case and sliding window
 ./run_deletion.sh --only MOLT
+./run_deletion.sh --only "MOLT HORNET" --scales 24 # two baselines, a device each
 ./run_deletion.sh --graphs <dir of real-world edge lists>
 ./run_deletion.sh --graphs <dir> --scales ""       # datasets only
 ```
 
-Builds and runs happen inside the container. Four baseline groups run in
-parallel on four devices, one baseline at a time within a group, with a short
+### Which GPU runs what
+
+With no `--only` the sweep runs four groups at once, one group per device, and
+the baselines inside a group run one after another so that no two of them ever
+share a device. Gunrock is alone in its group because its slab pool is
+allocated eagerly at 8 GiB:
+
+| device | baselines |
+|---|---|
+| 0 | `MOLT` `HORNET` |
+| 1 | `GPMA` `LPMA` |
+| 2 | `CUSTINGER` `FAIMGRAPH` |
+| 3 | `GUNROCK` |
+
+`--only` overrides the grouping and spreads instead: the first named baseline
+gets device 0, the second device 1, and so on, so `--only "MOLT HORNET"` runs
+both at the same time rather than serialising them on device 0. A name that is
+not in the table above is refused rather than silently skipped.
+
+Runs happen inside the container, with a short
 discarded warm-up per baseline because a cold GPU's clock ramp is a large
 fraction of a few-millisecond measurement. Logs land in `logs/`, one file per
 cell, each `DELETION`-prefixed line being one window.

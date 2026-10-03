@@ -404,8 +404,8 @@ __device__ inline bool molt_tc_lookup_level_tile(molt_device_view_t<vertex_t, ed
             if (keys[s] == key) { hit = true; }
           }
         } else if (molt_is_partitioned(height)) {
-          auto const levels = has_levels ? molt_partition_levels(height) : uint32_t{1};
           auto const root   = static_cast<uint64_t>(molt_root(locator));
+          auto const levels = has_levels ? view.growth.levels_at(height, root) : uint32_t{1};
           auto const nb0    = molt_partition_range<vertex_t, edge_t>(locator, degree);
 
           // This lane's level product, reached the way placement reached it.
@@ -724,7 +724,9 @@ __global__ static void molt_tc_miss_dump_kernel(molt_device_view_t<vertex_t, edg
       r.degree         = degree;
       r.height         = height;
       r.size_class     = molt_size_class(locator);
-      r.levels         = part ? molt_partition_levels(height) : 0u;
+      r.levels         = part ? view.growth.levels_at(
+                           height, static_cast<uint64_t>(molt_root(locator)))
+                              : 0u;
       r.nb0            = part ? static_cast<uint32_t>(
                        molt_partition_range<vertex_t, edge_t>(locator, degree))
                               : 0u;

@@ -57,7 +57,7 @@ I2   --stream_order bursty  --stream_shape alternating --stream_hot 3 --batch_ga
 ```
 
 LANCE additionally runs behind `--inline_low_degree 1 --partition 1
---iceberg 1 --sector 1 --rmm_pool --scan_work 0`, which the script holds and
+--iceberg 1 --sector 1 --deep_levels 1 --rmm_pool --scan_work 0`, which the script holds and
 which is not optional. The four raw stream flags are refused alongside
 `--figure`, because overriding one of them gives a stream that is neither I1
 nor I2.
@@ -115,26 +115,39 @@ because the query count is tied to the insertion count, four times the scans.
 ## Reproducing it
 
 Nothing is built or run on the host. `run_scan.sh` drives everything through
-`docker exec`, and the two names it needs are at the top of the script:
+`docker exec`, and the two names it needs come from the environment:
 
 | | |
 |---|---|
-| container | `lucid_burnell` |
-| conda env | `ppopp-dynamic-graph` |
+| container | `$LANCE_CONTAINER` |
+| conda env | `$LANCE_CONDA_ENV` |
 
 To compile or run anything here by hand, use the same pair:
 
 ```bash
-docker exec lucid_burnell bash -lc \
-  'source /opt/conda/etc/profile.d/conda.sh && conda activate ppopp-dynamic-graph && ...'
+docker exec "$LANCE_CONTAINER" bash -lc \
+  "source /opt/conda/etc/profile.d/conda.sh && conda activate $LANCE_CONDA_ENV && ..."
 ```
+
+Build the tree first. NOTE 2026-10-02: the runner used to compile its seven
+targets and no longer does. It measures what is on disk, so that a sweep
+cannot quietly become a build:
+
+```bash
+cd dynamic_datastructure_baselines/LANCE
+./build.sh libcugraph
+```
+
+Then:
 
 ```bash
 cd figure_script/scan/scan_after_insertion
+export LANCE_CONTAINER=<your container>   # optional; overrides the default
 ./run_scan.sh --figure 3               # exactly Figure 3, both arrivals
 ./run_scan.sh --figure 3 --arrivals I2 # one arrival model
 ./run_scan.sh --figure 3 --ratios 50   # one update share
 ./run_scan.sh --figure 3 --scales 24   # the preset, narrowed
+./run_scan.sh --figure 3 --only "MOLT HORNET" --scales 24
 
 ./run_scan.sh                          # scales 24 and 25, the full ladder
 ./run_scan.sh --scales 24
@@ -146,12 +159,32 @@ cd figure_script/scan/scan_after_insertion
 ./run_scan.sh --graphs ../../../../real-world-datasets --scales ""   # datasets only
 ```
 
+### Which GPU runs what
+
+With no `--only` the sweep runs six groups at once, one group per device, and
+the baselines inside a group run one after another so that no two of them ever
+share a device:
+
+| device | baselines |
+|---|---|
+| 0 | `GPMA` `LPMA` |
+| 1 | `CUSTINGER` |
+| 2 | `GUNROCK` |
+| 3 | `FAIMGRAPH` |
+| 4 | `MOLT` |
+| 5 | `HORNET` |
+
+`--only` overrides the grouping and spreads instead: the first named baseline
+gets device 0, the second device 1, and so on, so `--only "GPMA LPMA"` runs
+both at the same time rather than serialising them on device 0. A name that is
+not in the table above is refused rather than silently skipped.
+
 R-MAT runs before any dataset, so an early abort still leaves the comparable
 rows on disk. A real-world sweep needs no extra flag: the base is the whole
 file and the batch is generated from its degree distribution, as the
 graph-sources section below explains.
 
-The script builds the seven binaries, runs the six GPU groups side by side,
+The script runs the six GPU groups side by side,
 writes one log per baseline, scale and percentage into `logs/`, then calls
 `collect.py` to regenerate `results/`. Nothing in `results/` is written by
 hand, and `collect.py` can be re-run on its own since it only parses `logs/`.

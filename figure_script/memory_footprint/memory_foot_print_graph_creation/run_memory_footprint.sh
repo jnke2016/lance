@@ -27,12 +27,16 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # name differs per machine, and the path was one specific checkout.
 # CONTAINER=<one specific machine's container name>
 # BUILD=/one/specific/checkout/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
-CONTAINER="${LANCE_CONTAINER:-}"
-if [ -z "${CONTAINER}" ]; then
-  echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
-  echo "  export LANCE_CONTAINER=my-container" >&2
-  exit 2
-fi
+# NOTE 2026-10-02: the container falls back to a default instead of refusing
+# to start, so that the common case needs no exports. LANCE_CONTAINER still
+# overrides it, as LANCE_CONDA_ENV overrides the env. ORIGINAL:
+#   CONTAINER="${LANCE_CONTAINER:-}"
+#   if [ -z "${CONTAINER}" ]; then
+#     echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
+#     echo "  export LANCE_CONTAINER=my-container" >&2
+#     exit 2
+#   fi
+CONTAINER="${LANCE_CONTAINER:-lucid_burnell}"
 CONDA_ENV="${LANCE_CONDA_ENV:-ppopp-dynamic-graph}"
 # A missing environment is not a soft failure. conda activate returns 0 for a
 # name that does not exist, so cmake and nvcc then resolve to nothing, the
@@ -45,7 +49,20 @@ if ! docker exec "${CONTAINER}" bash -lc \
   echo "  export LANCE_CONDA_ENV=<your env>" >&2
   exit 2
 fi
-DEVICE=6                         # NVIDIA RTX PRO 6000 Blackwell, 97887 MiB
+# NOTE 2026-10-02: one device for the whole serial sweep replaced by the same
+# group map every other runner uses. The seven baselines are independent
+# measurements, so running them one behind the other on a single device turned
+# a sweep into a day. A group owns a device and its members run one after
+# another, so no two baselines ever share a device and no footprint is
+# measured against another process's allocations.
+# ORIGINAL: DEVICE=6   # NVIDIA RTX PRO 6000 Blackwell, 97887 MiB
+declare -A GPU=( [MOLT]=0 [HORNET]=0 [GPMA]=1 [LPMA]=1 [CUSTINGER]=2 \
+                 [FAIMGRAPH]=2 [GUNROCK]=3 )
+GROUP0="MOLT HORNET"
+GROUP1="GPMA LPMA"
+GROUP2="CUSTINGER FAIMGRAPH"
+GROUP3="GUNROCK"
+DEVICE=0
 # Three levels up from figure_script/<experiment>/<dir> is the repository root.
 BUILD="$(cd "${HERE}/../../.." && pwd)/dynamic_datastructure_baselines/LANCE/cpp/build"
 
@@ -58,6 +75,12 @@ ONLY=""          # empty means every baseline, as in run_insertion.sh
 # structures that work at a scale from the ones that do not.
 CAP=180
 
+# NOTE 2026-10-02: on top of the per-run cap above, each baseline gets a single
+# 1 hr TOTAL wall-clock budget across its whole sweep. sweep_baseline sets a
+# deadline; run_case clamps each run's timeout to the time left and skips once
+# the hour is gone.
+CAP_TOTAL=3600
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --scales)      SCALES="$2"; shift 2 ;;
@@ -65,14 +88,22 @@ while [ $# -gt 0 ]; do
     --graphs)      GRAPH_DIR="$2"; shift 2 ;;
     --device)      DEVICE="$2"; shift 2 ;;
     --cap)         CAP="$2"; shift 2 ;;
-    --baselines)   ONLY="$2"; shift 2 ;;
+    # NOTE 2026-10-02: --only is the name every other runner uses, so it is
+    # the name here too. --baselines still works, since it is in the logs of
+    # every sweep run before today.
+    # ORIGINAL: --baselines)   ONLY="$2"; shift 2 ;;
+    --only|--baselines) ONLY="$2"; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "${HERE}/logs" "${HERE}/results"
 STAMP="$(date +%Y%m%d_%H%M%S)"
-LOG="${HERE}/logs/sweep_${STAMP}.log"
+# NOTE 2026-10-02: one log per baseline rather than one per sweep, because
+# baselines now run concurrently and four processes appending to one file
+# cannot be read back. sweep_baseline sets this per call.
+# ORIGINAL: LOG="${HERE}/logs/sweep_${STAMP}.log"
+LOG=""
 
 # ------------------------------------------------------------------- baselines
 # Order is smallest to largest footprint, so a truncated run still reads
@@ -117,15 +148,18 @@ BENCHES="MOLT HORNET CUSTINGER FAIMGRAPH GUNROCK GPMA LPMA"
 # partition rather than iceberg.
 LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1"
 
-# --------------------------------------------------------------------- build
-echo "=== building" | tee -a "${LOG}"
-docker exec -e CUDA_VISIBLE_DEVICES="${DEVICE}" "${CONTAINER}" bash -lc "
-  source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
-  cd ${BUILD}
-  cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
-  ninja -j32 $(for b in ${BENCHES}; do printf '%s_FOOTPRINT_BENCH ' "$b"; done)
-" >> "${LOG}" 2>&1
-echo "build exit=$?" | tee -a "${LOG}"
+# NOTE 2026-10-02: the build step removed, as in every other runner. A runner
+# measures what is on disk; it does not decide when to compile. Build the tree
+# yourself with ./build.sh libcugraph, once, and run the sweeps against it.
+# ORIGINAL:
+#   echo "=== building" | tee -a "${LOG}"
+#   docker exec -e CUDA_VISIBLE_DEVICES="${DEVICE}" "${CONTAINER}" bash -lc "
+#     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
+#     cd ${BUILD}
+#     cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+#     ninja -j32 $(for b in ${BENCHES}; do printf '%s_FOOTPRINT_BENCH ' "$b"; done)
+#   " >> "${LOG}" 2>&1
+#   echo "build exit=$?" | tee -a "${LOG}"
 
 # ----------------------------------------------------------------------- run
 # LD_PRELOAD is not optional: the conda environment carries an unrelated
@@ -133,14 +167,35 @@ echo "build exit=$?" | tee -a "${LOG}"
 # it instead of the one just built.
 run_case() {
   local bench="$1"; shift
+  local cap="${CAP}"
+  # NOTE 2026-10-02: clamp to the baseline's remaining 1 hr total budget.
+  if [ -n "${__deadline:-}" ]; then
+    local __rem=$(( __deadline - $(date +%s) ))
+    if [ ${__rem} -le 0 ]; then
+      echo "rc_${bench}=budget" >> "${LOG}"
+      return
+    fi
+    [ ${cap} -gt ${__rem} ] && cap=${__rem}
+  fi
   docker exec -e CUDA_VISIBLE_DEVICES="${DEVICE}" "${CONTAINER}" bash -lc "
     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
     cd ${BUILD}
     export LD_PRELOAD=\$PWD/libcugraph.so ${EXTRA_ENV:-}
-    timeout ${CAP} ./${bench}_FOOTPRINT_BENCH $*
+    timeout ${cap} ./${bench}_FOOTPRINT_BENCH $*
   " >> "${LOG}" 2>&1
   echo "rc_${bench}=$?" >> "${LOG}"
 }
+
+# NOTE 2026-10-02: the sweep body wrapped in a function taking the baseline
+# and its device, so that the four groups can run at once. The body itself is
+# unchanged; the only edits are the two filters that skip every baseline but
+# THIS, and the log name.
+sweep_baseline() {
+local THIS="$1"
+DEVICE="$2"
+LOG="${HERE}/logs/sweep_${THIS}_${STAMP}.log"
+# NOTE 2026-10-02: one 1 hr total wall-clock budget for this baseline's sweep.
+local __deadline=$(( $(date +%s) + CAP_TOTAL ))
 
 {
   echo "# $(date -Is)  container=${CONTAINER}  env=${CONDA_ENV}  device=${DEVICE}  cap=${CAP}s"
@@ -150,6 +205,7 @@ run_case() {
 
 for s in ${SCALES}; do
   for b in ${BENCHES}; do
+    [ "${b}" = "${THIS}" ] || continue
     # cuStinger aborts at s26 and was not attempted above it; the cell is
     # untested rather than known to fail, and the README says so.
     if [ "${b}" = "CUSTINGER" ] && [ "${s}" -gt 25 ]; then continue; fi
@@ -176,6 +232,7 @@ if [ -n "${GRAPH_DIR}" ]; then
   for f in "${GRAPH_DIR}"/*; do
     [ -f "${f}" ] || continue
     for b in ${BENCHES}; do
+      [ "${b}" = "${THIS}" ] || continue
       echo "----- ${b} $(basename "${f}")" >> "${LOG}"
       # NOTE 2026-09-28: LANCE_FLAGS added here. It was missing, so a
       # real-world graph was built with the benchmark's defaults, which have
@@ -189,6 +246,39 @@ fi
 
 echo "SWEEPDONE" >> "${LOG}"
 echo "log: ${LOG}"
+}
+
+# NOTE 2026-10-02: the launcher. With no --only the four groups run at once,
+# one group per device, and a group's members run one behind the other. With
+# --only the named baselines spread one per device instead of inheriting the
+# grouping, so `--only "MOLT HORNET"` measures both at the same time rather
+# than serialising them on device 0.
+run_group() {
+  local dev="$1"; shift
+  for b in "$@"; do
+    sweep_baseline "${b}" "${dev}"
+    echo "${b} done on device ${dev}"
+  done
+}
+
+if [ -n "${ONLY}" ]; then
+  _d=0
+  for _b in ${ONLY}; do
+    if [ -z "${GPU[${_b}]+x}" ]; then
+      echo "unknown baseline in --only: ${_b}" >&2
+      exit 2
+    fi
+    run_group "${_d}" "${_b}" &
+    _d=$((_d + 1))
+  done
+else
+  run_group 0 ${GROUP0} &
+  run_group 1 ${GROUP1} &
+  run_group 2 ${GROUP2} &
+  run_group 3 ${GROUP3} &
+fi
+wait
+echo "logs: ${HERE}/logs/sweep_*_${STAMP}.log"
 
 # ------------------------------------------------------------------- collect
 # NOTE 2026-09-28: was collect.py, deleted. It ordered logs by filename and

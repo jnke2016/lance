@@ -2213,12 +2213,22 @@ void get_nbrlist_offset(SIZE_TYPE *nbrlist_len, SIZE_TYPE *offset, SIZE_TYPE siz
  *
  * Original signature ended: KEY_TYPE *constraint, VALUE_PTR v_list
  */
+// NOTE: MODIFIED FROM THE ORIGINAL. A `walk_sink` parameter was appended so the
+// store-off (walk-only) pass has an observable side effect. With `store=false`
+// and no sink the loop produced nothing the kernel wrote anywhere, so the
+// compiler eliminated the neighbour loads and the walk timer measured an empty
+// kernel (~0.01 ms, impossible throughput). Each thread now accumulates the
+// neighbours it visits in a register and writes that sum once to walk_sink,
+// which keeps the loads live at the cost of one write per thread rather than
+// per edge, so the walk stays cheaper than the materialising store.
+// Original signature ended: KEY_TYPE *constraint, VALUE_PTR v_list, bool store = true
 __global__
 void get_nbrlist_kernel(KEY_PTR keys[], VALUE_PTR values[], SIZE_TYPE *query_srcs, SIZE_TYPE *nbr_list, SIZE_TYPE *nbrlist_offset, \
     SIZE_TYPE *nbrlist_len, SIZE_TYPE *csr_idx, SIZE_TYPE *csr_lane, SIZE_TYPE srcs_num, SIZE_TYPE total_nbrlist_len, SIZE_TYPE tree_height, \
-    KEY_TYPE *constraint, VALUE_PTR v_list, bool store = true) {
+    KEY_TYPE *constraint, VALUE_PTR v_list, bool store = true, SIZE_TYPE *walk_sink = nullptr) {
 
     SIZE_TYPE global_idx = blockDim.x * blockIdx.x + threadIdx.x;
+    SIZE_TYPE walk_acc = 0;  // MODIFIED: per-thread sink accumulator (walk-only)
     for (SIZE_TYPE i = global_idx; i < total_nbrlist_len; i += (gridDim.x * blockDim.x)) {
 
         //binary search which node the i-th global edge belongs to
@@ -2263,10 +2273,17 @@ void get_nbrlist_kernel(KEY_PTR keys[], VALUE_PTR values[], SIZE_TYPE *query_src
         		nbr_list[i] = nbr;
         		v_list[i] = values[idx][lane];
         	}
+        	else
+        		walk_acc += nbr;  // MODIFIED: keep the load live when not storing
 	}
         else if (store)
         	nbr_list[i] = SIZE_NONE;
+        else
+        	walk_acc += nbr;  // MODIFIED: keep the load live when not storing
     }
+    // MODIFIED: one write per thread so the walk-only pass is not dead code.
+    if (!store && walk_sink != nullptr)
+        walk_sink[global_idx] = walk_acc;
 }
 
 __global__

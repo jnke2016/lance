@@ -45,7 +45,8 @@ __global__ void d_faimGraphToCSR(MemoryManager* memory_manager,
                                  int page_size,
                                  bool store,
                                  const vertex_t* vertex_list,
-                                 int vertex_list_size);
+                                 int vertex_list_size,
+                                 unsigned long long* walk_sink);
 }  // namespace faimGraphGeneral
 
 #include <chrono>
@@ -203,6 +204,12 @@ int main(int argc, char** argv)
   cudaMalloc(&d_offset, (size_t{V} + 1) * sizeof(vertex_t));
   cudaMalloc(&d_adjacency,
              (static_cast<size_t>(E) + static_cast<size_t>(total_window)) * sizeof(vertex_t));
+  // One sink cell per thread the walk launches, so a store-off walk keeps its
+  // reads live (see d_faimGraphToCSR's walk_sink). The grid is at most
+  // (V / block) + 1 blocks, so V + block cells covers every thread index.
+  unsigned long long* d_walk_sink = nullptr;
+  cudaMalloc(&d_walk_sink,
+             (static_cast<size_t>(V) + KERNEL_LAUNCH_BLOCK_SIZE) * sizeof(unsigned long long));
   cudaDeviceSynchronize();
 
   int64_t cum = 0;
@@ -277,7 +284,10 @@ int main(int argc, char** argv)
                                              // Every id is a vertex index, so it is non-negative
                                              // and the bit pattern is the same either way.
                                              reinterpret_cast<vertex_t const*>(d_smp),
-                                             static_cast<int>(k));
+                                             static_cast<int>(k),
+                                             // Only the store-off walk needs the sink to stay live;
+                                             // the materialising pass is kept alive by its writes.
+                                             store ? nullptr : d_walk_sink);
       cudaDeviceSynchronize();
     };
     walk(false);
@@ -329,7 +339,7 @@ int main(int argc, char** argv)
     cudaFree(w_d);
   }
 
-  cudaFree(d_mem_req); cudaFree(d_offset); cudaFree(d_adjacency);
+  cudaFree(d_mem_req); cudaFree(d_offset); cudaFree(d_adjacency); cudaFree(d_walk_sink);
   if (d_span != nullptr) { cudaFree(d_span); }
 
   graph_src::destroy(source);

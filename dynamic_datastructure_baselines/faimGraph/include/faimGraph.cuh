@@ -226,9 +226,21 @@ namespace faimGraphGeneral
 										int page_size,
 										bool store = true,
 										const vertex_t* vertex_list = nullptr,
-										int vertex_list_size = 0)
+										int vertex_list_size = 0,
+										unsigned long long* walk_sink = nullptr)
 	{
-		int tid = threadIdx.x + blockIdx.x*blockDim.x;
+		// NOTE: MODIFIED FROM THE ORIGINAL. `walk_sink`, when given, receives one
+		// value per thread. A store-off walk (store==false) writes no adjacency,
+		// so without an observable side effect the compiler removes the page-chase
+		// loop below entirely and the "walk" times nothing (0.013 ms against a
+		// 0.19 ms materialise at scale 15). Accumulating the destinations into a
+		// register and writing that register ONCE per thread keeps every neighbour
+		// read live at a cost the materialising pass does not already pay -- no
+		// per-edge write, no atomics. `slot` is the raw thread index so the write
+		// targets a distinct cell even when `vertex_list` remaps `tid`. nullptr
+		// restores the original behaviour for every other caller.
+		int const slot = threadIdx.x + blockIdx.x*blockDim.x;
+		int tid = slot;
 		// NOTE: MODIFIED FROM THE ORIGINAL. `vertex_list`, when it is given,
 		// names the vertices this launch should answer for, so the kernel walks
 		// a drawn sample instead of every vertex. The mixed update/query
@@ -270,6 +282,7 @@ namespace faimGraphGeneral
 
 		// Write EdgeData
 		int offset_index = offset[tid];
+		unsigned long long acc = 0;  // MODIFIED: keeps a store-off walk's reads live; see walk_sink.
 		for(int i = 0, j = 0; j < number_neighbours; ++i)
 		{
 			// Normal case
@@ -279,10 +292,16 @@ namespace faimGraphGeneral
 				// MODIFIED: guarded by `store`. Original: adjacency[offset_index + j] = adj_dest;
 				if(store)
 					adjacency[offset_index + j] = adj_dest;
+				acc += static_cast<unsigned long long>(adj_dest);  // MODIFIED
 				j += 1;
 			}  
 			adjacency_iterator.advanceIterator(i, edges_per_page, memory, page_size, memory_manager->start_index);
 		}
+
+		// MODIFIED: one write per thread so the loop above cannot be optimised out
+		// when store is false. See the note on walk_sink.
+		if(walk_sink != nullptr)
+			walk_sink[slot] = acc;
 
 		return;
 	}

@@ -32,7 +32,17 @@ __global__ void deviceUpdatesSweep1(cuStinger* custing, BatchUpdateData* bud,int
 		if(pos>=batchSize)
 			break;
 		vertexId_t src = d_updatesSrc[pos],dst = d_updatesDst[pos];
+		/* NOTE: MODIFIED FROM THE ORIGINAL. The scan walked the live used
+		 * count. A block that finds the adjacency full increments that count
+		 * and then rolls it back, and another block can read it in between,
+		 * one past the allocated block. The edge block has no spare slot when
+		 * the capacity is a multiple of 16 ids. The scan stops at the capacity.
+		 *
+		 * ORIGINAL:
+		 *   length_t srcInitSize = d_utilized[src];
+		 */
 		length_t srcInitSize = d_utilized[src];
+		if (srcInitSize > d_max[src]) srcInitSize = d_max[src];
 		if(threadIdx.x ==0)
 			*found=0;
 		__syncthreads();
@@ -111,7 +121,13 @@ __global__ void deviceUpdatesSweep2(cuStinger* custing, BatchUpdateData* bud,int
 			break;
 		length_t indInc = d_indIncomplete[pos];
 		vertexId_t src = d_updatesSrc[indInc],dst = d_updatesDst[indInc];
+		/* NOTE: MODIFIED FROM THE ORIGINAL. Same bound as sweep 1.
+		 *
+		 * ORIGINAL:
+		 *   length_t srcInitSize = d_utilized[src];
+		 */
 		length_t srcInitSize = d_utilized[src];
+		if (srcInitSize > d_max[src]) srcInitSize = d_max[src];
 
 		if(threadIdx.x==0)
 			*found=0;
@@ -129,8 +145,19 @@ __global__ void deviceUpdatesSweep2(cuStinger* custing, BatchUpdateData* bud,int
 		if(*found==0 && threadIdx.x==0){
 			// Requesting a spot for insertion.			
 			length_t ret =  atomicAdd(d_utilized+src, 1);
-			d_adj[src]->dst[ret] = dst;
+			/* NOTE: MODIFIED FROM THE ORIGINAL. The store ran before the
+			 * capacity check, so a full vertex was written one past its block
+			 * and the count was left high. The first sweep's scan bound does
+			 * not cover this write. The store is inside the check, and a slot
+			 * past the end is given back.
+			 *
+			 * ORIGINAL:
+			 *   d_adj[src]->dst[ret] = dst;
+			 *   if(ret<d_max[src]){
+			 */
+			// d_adj[src]->dst[ret] = dst;
 			if(ret<d_max[src]){
+				d_adj[src]->dst[ret] = dst;
 				length_t dupInBatch=0;
 				// There might be an identical edge in the batch and we want to avoid adding it twice.
 				// We are checking if possibly a different thread might have added it.
@@ -141,12 +168,25 @@ __global__ void deviceUpdatesSweep2(cuStinger* custing, BatchUpdateData* bud,int
 				if(dupInBatch){
 					// Duplicate edge in the batch. A redundant edge has been allocated in the used array for this edge.					
 					length_t duplicateID =  atomicAdd(d_dupCount, 1);
-					d_indDuplicate[duplicateID] = pos;
+					/* NOTE: MODIFIED FROM THE ORIGINAL. `pos` here is the
+					 * index in the incomplete list. The removal kernel reads
+					 * this value as a batch index. The batch index is `indInc`.
+					 *
+					 * ORIGINAL:
+					 *   d_indDuplicate[duplicateID] = pos;
+					 */
+					// d_indDuplicate[duplicateID] = pos;
+					d_indDuplicate[duplicateID] = indInc;
 					d_dupRelPos[duplicateID] = ret;
 				}
 			}
 			else{
-				printf("This should never happen because of reallaction");
+				/* NOTE: MODIFIED FROM THE ORIGINAL.
+				 * ORIGINAL:
+				 *   printf("This should never happen because of reallaction");
+				 */
+				// printf("This should never happen because of reallaction");
+				atomicSub(d_utilized+src,1);
 			}
 		}
 	}
@@ -175,7 +215,18 @@ __global__ void deviceRemoveInsertedDuplicates(cuStinger* custing, BatchUpdateDa
 		if (threadIdx.x==0){
 			length_t indDup = d_indDuplicate[pos];
 			vertexId_t src    = d_updatesSrc[indDup];
-			length_t relPos = d_dupRelPos[indDup];
+			/* NOTE: MODIFIED FROM THE ORIGINAL. The adjacency slot is stored
+			 * at d_dupRelPos[duplicateID], and `pos` is that id. `indDup` is
+			 * the batch position. Reading d_dupRelPos[indDup] indexes a slot
+			 * that was never written, and the copy below then walks off the
+			 * adjacency. Observed on the bursty 80% stream, window 8, the
+			 * first window that contained a duplicate.
+			 *
+			 * ORIGINAL:
+			 *   length_t relPos = d_dupRelPos[indDup];
+			 */
+			// length_t relPos = d_dupRelPos[indDup];
+			length_t relPos = d_dupRelPos[pos];
 
 			length_t ret =  atomicSub(d_utilized+src, 1);
 			if(ret>0){

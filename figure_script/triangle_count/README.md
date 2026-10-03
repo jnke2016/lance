@@ -11,24 +11,43 @@ is documented here.
 
 | | |
 |---|---|
-| container | `lucid_burnell` |
-| conda env | `ppopp-dynamic-graph` |
+| container | `$LANCE_CONTAINER` |
+| conda env | `$LANCE_CONDA_ENV` |
 
 ---
 
 ## Reproducing it
 
+Build the tree first. NOTE 2026-10-02: the runner used to compile its targets
+and no longer does. It measures what is on disk, so that a sweep cannot
+quietly become a build:
+
+```bash
+cd dynamic_datastructure_baselines/LANCE
+./build.sh libcugraph
+```
+
+Then:
+
 ```bash
 cd figure_script/triangle_count
+export LANCE_CONTAINER=<your container>   # optional; overrides the default
 ./run_triangle_count.sh                      # scales 24 and 25, the full ladder
 ./run_triangle_count.sh --scales 24
 ./run_triangle_count.sh --pcts "0.1 1 10"
 ./run_triangle_count.sh --windows 5
 ./run_triangle_count.sh --only MOLT
+./run_triangle_count.sh --only MOLT --scales 24   # one baseline, one scale
 ./run_triangle_count.sh --verify             # check every count against a host count
 ./run_triangle_count.sh --graphs ../../real-world-datasets
 ./run_triangle_count.sh --graphs DIR --scales ""           # the datasets only
 ```
+
+### Which GPU runs what
+
+One baseline per device, so no grouping is needed and `--only` changes nothing
+about the pinning: `CUSTINGER` is always on device 1 and `MOLT` always on
+device 4, whether either runs alone or both run together.
 
 The script is `../PageRank/run_pagerank.sh` with the triangle count in place of
 PageRank, and `collect.py` is that study's with `TRIANGLE` in place of
@@ -494,7 +513,7 @@ advantaged by the timing rule:
 line 71 and passes it at line 202, matching `run_pagerank.sh`:
 
 ```
---inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool
+--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool
 ```
 
 Invoking `MOLT_TC_BENCH` by hand without these runs with partition, iceberg and

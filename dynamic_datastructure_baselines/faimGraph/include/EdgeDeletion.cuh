@@ -644,12 +644,33 @@ void EdgeUpdateManager<VertexDataType, EdgeDataType, UpdateDataType>::deviceEdge
   ScopedMemoryAccessHelper scoped_mem_access_counter(memory_manager.get(), sizeof(UpdateDataType) *  batch_size);
 
   // Copy updates to device if necessary
+  /* NOTE: MODIFIED FROM THE ORIGINAL. The staging allocation and the
+   * host-to-device copy are skipped when d_edge_update is already set.
+   *
+   * The update bench stages the expiry batch on the device and only resizes
+   * the host vector, the same way insertion does. These two lines replaced
+   * that pointer with a copy of the empty host vector, so the kernel deleted
+   * edges that were not in the graph. Every slide then reported removed=0
+   * and the query still found the whole window. Observed on the scale-23
+   * sliding window, I1, from the first slide.
+   *
+   * ORIGINAL:
+   *   TemporaryMemoryAccessHeap temp_memory_dispenser(memory_manager.get(), memory_manager->next_free_vertex_index, sizeof(VertexDataType));
+   *   updates->d_edge_update = temp_memory_dispenser.getTemporaryMemory<UpdateDataType>(batch_size);
+   *   HANDLE_ERROR(cudaMemcpy(updates->d_edge_update,
+   *                           updates->edge_update.data(),
+   *                           sizeof(UpdateDataType) * batch_size,
+   *                           cudaMemcpyHostToDevice));
+   */
   TemporaryMemoryAccessHeap temp_memory_dispenser(memory_manager.get(), memory_manager->next_free_vertex_index, sizeof(VertexDataType));
-  updates->d_edge_update = temp_memory_dispenser.getTemporaryMemory<UpdateDataType>(batch_size);
-  HANDLE_ERROR(cudaMemcpy(updates->d_edge_update,
-                          updates->edge_update.data(),
-                          sizeof(UpdateDataType) * batch_size,
-                          cudaMemcpyHostToDevice));
+  if (updates->d_edge_update == nullptr)
+  {
+    updates->d_edge_update = temp_memory_dispenser.getTemporaryMemory<UpdateDataType>(batch_size);
+    HANDLE_ERROR(cudaMemcpy(updates->d_edge_update,
+                            updates->edge_update.data(),
+                            sizeof(UpdateDataType) * batch_size,
+                            cudaMemcpyHostToDevice));
+  }
  
 
   ConfigurationParameters::DeletionVariant deletion_variant = config->testruns_.at(config->testrun_index_)->params->deletion_variant_;

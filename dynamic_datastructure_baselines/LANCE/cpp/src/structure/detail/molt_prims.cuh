@@ -341,10 +341,10 @@ __device__ inline uint32_t molt_vertex_blocks(molt_device_view_t<vertex_t, edge_
   }
 
   if (molt_is_partitioned(h)) {
-    auto const levels = molt_partition_levels(h);
+    auto const root   = static_cast<uint64_t>(molt_root(loc));
+    auto const levels = view.growth.levels_at(h, root);
     auto const nb0    = molt_partition_range<vertex_t, edge_t>(loc, molt_degree_of(desc));
 
-    auto const root  = static_cast<uint64_t>(molt_root(loc));
     auto const base0 = (levels > 1u)
                          ? static_cast<molt_unit_t>(view.growth.level_at(root, 0).base)
                          : molt_root(loc);
@@ -490,8 +490,8 @@ __device__ inline uint32_t molt_vertex_blocks_arith(
   if (h == 1u) { return 1u; }
 
   if (molt_is_partitioned(h)) {
-    auto const levels = molt_partition_levels(h);
     auto const root   = static_cast<uint64_t>(molt_root(loc));
+    auto const levels = view.growth.levels_at(h, root);
     uint32_t n = static_cast<uint32_t>(molt_partition_range<vertex_t, edge_t>(
       loc, molt_degree_of(desc)));
     for (uint32_t l = 1; l < levels; ++l) { n += view.growth.level_at(root, l).buckets; }
@@ -512,9 +512,8 @@ __device__ inline molt_unit_t molt_partition_block_at(
     geometry::class_units(geometry::multi_leaf_class));
 
   auto const loc    = desc.locator;
-  auto const levels = molt_partition_levels(molt_height(loc));
   auto const root   = static_cast<uint64_t>(molt_root(loc));
-
+  auto const levels = view.growth.levels_at(molt_height(loc), root);
   auto const nb0 = static_cast<uint32_t>(
     molt_partition_range<vertex_t, edge_t>(loc, molt_degree_of(desc)));
   if (k < nb0) {

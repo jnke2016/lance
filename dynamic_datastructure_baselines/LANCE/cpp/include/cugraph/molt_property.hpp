@@ -250,9 +250,16 @@ struct molt_edge_property_view_t {
 template <typename vertex_t, typename edge_t, typename T>
 class molt_edge_property_t {
  public:
+  // NOTE 2026-10-02: one more initializer under MOLT_16B_LEAF. Same reason as
+  // molt_pool_t's chunk_bases_: a std::array of device_uvector must name every
+  // element, so this is the one place the class count cannot be a loop.
+  // ORIGINAL: three initializers.
   explicit molt_edge_property_t(raft::handle_t const& handle)
     : buffers_{{rmm::device_uvector<T>(0, handle.get_stream()),
                 rmm::device_uvector<T>(0, handle.get_stream()),
+#ifdef MOLT_16B_LEAF
+                rmm::device_uvector<T>(0, handle.get_stream()),
+#endif
                 rmm::device_uvector<T>(0, handle.get_stream())}},
       inline_(0, handle.get_stream())
   {

@@ -791,17 +791,44 @@ move_adjacency_lists(
     //        duplicate_flag.data().get(), DeviceType::DEVICE,
     //        reallocated_vertices_count);
     CUDA_CHECK_LAST()
-    if (is_insert) {
-    cub_prefixsum.run(d_realloc_v_data. template get<0>(),
-            duplicate_flag.size(),
-            duplicate_flag.data().get());
-    } else {
-    cub_prefixsum.run(d_new_v_data. template get<0>(),
-            duplicate_flag.size(),
-            duplicate_flag.data().get());
+    /* NOTE: MODIFIED FROM THE ORIGINAL. The scan length was
+     * duplicate_flag.size(), which is reallocated_vertices_count + 1, while
+     * the input holds only reallocated_vertices_count degrees. compute-sanitizer
+     * reports a 4-byte read one past a 4-byte allocation on a one-vertex
+     * reallocation. The exclusive sum of the degrees is written as before, and
+     * the final slot, which binarySearchLB reads as the total, is the sum of
+     * the last output and the last input.
+     *
+     * ORIGINAL:
+     *   if (is_insert) {
+     *   cub_prefixsum.run(d_realloc_v_data. template get<0>(),
+     *           duplicate_flag.size(),
+     *           duplicate_flag.data().get());
+     *   } else {
+     *   cub_prefixsum.run(d_new_v_data. template get<0>(),
+     *           duplicate_flag.size(),
+     *           duplicate_flag.data().get());
+     *   }
+     *   CUDA_CHECK_LAST()
+     *   degree_t total_work = duplicate_flag[duplicate_flag.size() - 1];
+     */
+    degree_t total_work = 0;
+    if (reallocated_vertices_count != 0) {
+        degree_t* in = is_insert ? d_realloc_v_data.template get<0>()
+                                 : d_new_v_data.template get<0>();
+        cub_prefixsum.run(in, reallocated_vertices_count,
+                          duplicate_flag.data().get());
+        CUDA_CHECK_LAST()
+        degree_t last_in = 0;
+        degree_t last_out = 0;
+        cudaMemcpy(&last_in, in + reallocated_vertices_count - 1,
+                   sizeof(degree_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&last_out,
+                   duplicate_flag.data().get() + reallocated_vertices_count - 1,
+                   sizeof(degree_t), cudaMemcpyDeviceToHost);
+        duplicate_flag[reallocated_vertices_count] = last_out + last_in;
+        total_work = last_out + last_in;
     }
-    CUDA_CHECK_LAST()
-    degree_t total_work = duplicate_flag[duplicate_flag.size() - 1];
     if (total_work != 0)  {
       const int BLOCK_SIZE = 256;
       int smem = xlib::DeviceProperty::smem_per_block<degree_t>(BLOCK_SIZE);

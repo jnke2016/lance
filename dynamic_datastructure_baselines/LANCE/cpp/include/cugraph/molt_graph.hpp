@@ -32,8 +32,6 @@
  */
 #pragma once
 
-#include <cstdio>
-
 #include <cugraph/graph_view.hpp>
 
 #include <raft/core/device_span.hpp>
@@ -57,6 +55,7 @@ namespace cugraph {
 
 /// Which 32 B piece of the pool — not a byte address and not an edge id. A
 /// block spans `class_units(c)` consecutive units and is named by its first.
+/// (16 B under MOLT_16B_LEAF; see molt_geometry_t::unit_bytes.)
 ///
 /// 64-bit whatever the graph's types, because **units can outnumber edges.** A
 /// unit counts blocks, and a 128 B block may hold as little as one live key, so
@@ -72,7 +71,22 @@ using molt_unit_t = uint64_t;
 /// Three leaf *block sizes*: 32, 64 and 128 B (item 31). At namespace scope
 /// rather than only inside the geometry because `molt_class_layout_t` is not
 /// templated and needs it as an array bound.
+///
+/// NOTE 2026-10-02: FOUR under MOLT_16B_LEAF, adding a 16 B class BELOW the
+/// three. It is below and not above because `class_bytes(c) = unit_bytes << c`
+/// makes the ladder ascend with the index, so a smaller class can only be a
+/// smaller index and every class above it shifts up by one. Nothing reads a
+/// class by its literal number: every leaf-touching site takes the class out
+/// of the locator and asks `class_slots(c)` / `class_units(c)`, and the top
+/// class is named `multi_leaf_class` rather than 2. The sites that did
+/// enumerate the classes by hand are the allocation ones, and they are now
+/// loops; see molt_class_layout, molt_build.cuh and molt_insert_impl.cuh.
+/// ORIGINAL: inline constexpr uint32_t molt_num_size_classes = 3;
+#ifdef MOLT_16B_LEAF
+inline constexpr uint32_t molt_num_size_classes = 4;
+#else
 inline constexpr uint32_t molt_num_size_classes = 3;
+#endif
 
 /// Not a fourth block size. The locator's size_class field is 2 bits, so it
 /// can hold 0, 1, 2, or 3. 0 / 1 / 2 are the three leaf sizes above. 3 is a
@@ -85,7 +99,13 @@ inline constexpr uint32_t molt_num_size_classes = 3;
 ///
 ///   class == 3 means: slots 14/15 of the root are reserved. Leaves are
 ///   still 128 B (class 2). There is no 256 B class.
-inline constexpr uint32_t molt_overflow_size_class = 3;
+///
+/// NOTE 2026-10-02: written as `molt_num_size_classes` rather than the literal
+/// 3, so it is always the first code the ladder does not use. Under
+/// MOLT_16B_LEAF that is 4, which needs the third size_class bit; see
+/// molt_descriptor_t::size_class_bits.
+/// ORIGINAL: inline constexpr uint32_t molt_overflow_size_class = 3;
+inline constexpr uint32_t molt_overflow_size_class = molt_num_size_classes;
 
 /// When the flag above is set, the last two root slots are not body separators.
 /// Descent of the body skips both.
@@ -168,6 +188,25 @@ __host__ __device__ constexpr uint32_t molt_unpack_ov_height(vertex_t meta)
  *   entry          4+4 = 8 B          8+8 = 16 B
  *   fanout = 64/W    16                  8
  *   node use       128/128 B          128/128 B   no padding either way
+ *
+ * NOTE 2026-10-02: under MOLT_16B_LEAF the ladder gains a 16 B class at the
+ * bottom and every class above it shifts up one index, so the table reads
+ *
+ *                 (v32,e32)          (v64,e64)
+ *   class 0        16 B,  4           16 B,  2    slots
+ *   class 1        32 B,  8           32 B,  4    slots
+ *   class 2        64 B, 16           64 B,  8    slots
+ *   class 3       128 B, 32          128 B, 16    slots
+ *
+ * The bottom row is unchanged, which is the whole reason nothing outside the
+ * allocation path moves: `max_slots` is still 32 at int32, an internal node is
+ * still 128 B, and one lane per slot still fits a warp.
+ *
+ * WHO MAY TAKE THE 16 B CLASS. Only a run with partitioning on, and that is a
+ * runtime condition on a compile-time ladder: see molt_shape_of, which starts
+ * its search at class 1 when `partition` is false. With the option on and
+ * partitioning off, class 0 exists and is never allocated, which costs one
+ * empty entry in each per-class array and nothing else.
  */
 
 template <typename vertex_t, typename edge_t>
@@ -177,7 +216,18 @@ struct molt_geometry_t {
   /// a child entry as STORED in an internal node: a unit index, W bytes wide
   using child_t = std::make_unsigned_t<edge_t>;
 
+  // NOTE 2026-10-02: 16 under MOLT_16B_LEAF. `class_units(c) = 1 << c` cannot
+  // express half a unit, so a 16 B block is simply unaddressable by the pool
+  // while the unit is 32 B. Halving the unit instead of special-casing the
+  // class keeps both class formulas verbatim and turns the ladder into
+  // 16/32/64/128 with class_units 1/2/4/8. The knock-ons are chunk_shift and
+  // node_units below, and a 32-bit unit index that now reaches 64 GiB of pool
+  // instead of 128 GiB. ORIGINAL: static constexpr size_t unit_bytes = 32;
+#ifdef MOLT_16B_LEAF
+  static constexpr size_t unit_bytes = 16;   // allocation unit, and the transfer sector
+#else
   static constexpr size_t unit_bytes = 32;   // allocation unit, and the transfer sector
+#endif
   static constexpr size_t node_bytes = 128;  // an internal node, always (item 3)
 
   static constexpr size_t words_per_unit   = unit_bytes / sizeof(vertex_t);
@@ -214,7 +264,14 @@ struct molt_geometry_t {
   // (chunk, offset) by shift and mask rather than by division.
   static constexpr size_t chunk_bytes     = size_t{2} << 20;
   static constexpr size_t units_per_chunk = chunk_bytes / unit_bytes;
+  // NOTE 2026-10-02: 17 under MOLT_16B_LEAF, since halving the unit doubles
+  // the units in a chunk. The static_assert below is what pins the two
+  // together. ORIGINAL: static constexpr int chunk_shift = 16;
+#ifdef MOLT_16B_LEAF
+  static constexpr int chunk_shift        = 17;
+#else
   static constexpr int chunk_shift        = 16;
+#endif
   static constexpr molt_unit_t chunk_mask = units_per_chunk - 1;
 
   static_assert(units_per_chunk == (size_t{1} << chunk_shift),
@@ -235,8 +292,18 @@ struct molt_geometry_t {
   static_assert(sizeof(edge_t) == sizeof(vertex_t),
                 "MOLT supports matched types only: (int32,int32) or (int64,int64)");
 
-  static_assert(unit_bytes % sizeof(vertex_t) == 0, "a 32 B unit must be a whole number of keys");
-  static_assert(node_bytes / unit_bytes == 4, "an internal node must be four units");
+  static_assert(unit_bytes % sizeof(vertex_t) == 0, "a unit must be a whole number of keys");
+  // NOTE 2026-10-02: was `node_bytes / unit_bytes == 4`, which is 8 once the
+  // unit is 16 B. The four was never the point. What the build and the
+  // allocator actually rely on is that an internal node is exactly one block
+  // of the largest class, so that `node_units` and `class_units(multi_leaf_class)`
+  // can be used interchangeably when carving the top class into leaves then
+  // nodes. That is the invariant, and it holds either way: 4 == 4 with a 32 B
+  // unit and 8 == 8 with a 16 B one.
+  // ORIGINAL: static_assert(node_bytes / unit_bytes == 4, "an internal node must be four units");
+  static_assert(node_bytes % unit_bytes == 0, "an internal node must be a whole number of units");
+  static_assert(node_units == class_units(multi_leaf_class),
+                "an internal node must be exactly one block of the largest class");
   // A leaf is now nothing but keys, so the block must divide exactly.
   static_assert(class_slots(multi_leaf_class) * sizeof(vertex_t) == class_bytes(multi_leaf_class),
                 "a leaf must be a whole number of keys with no header (requirement 134)");
@@ -478,10 +545,24 @@ struct molt_descriptor_t {
   // (molt_delete.cuh), so any field packed above the degree would be corrupted
   // by the borrow. Lane 1 is only ever written whole, through
   // molt_publish_descriptor or a locator repack, so it is safe.
+  // NOTE 2026-10-02: under MOLT_16B_LEAF the class field needs a third bit,
+  // because the ladder is four codes and molt_overflow_size_class is a fifth.
+  // Lane 1 is exactly full — the static_assert below says so — so the bit has
+  // to come out of another field, and nb0 is the only one with slack: the
+  // comment under nb0_mask puts 25 bits at 33 M buckets, which is 939 M keys
+  // in a single vertex at int32, so 24 bits still reaches 470 M and the side
+  // table stays empty on any graph anyone will build.
+  // ORIGINAL: nb0_bits = 25, size_class_bits = 2.
   static constexpr int root_bits       = 32;
+#ifdef MOLT_16B_LEAF
+  static constexpr int nb0_bits        = 24;
+  static constexpr int height_bits     = 5;
+  static constexpr int size_class_bits = 3;
+#else
   static constexpr int nb0_bits        = 25;
   static constexpr int height_bits     = 5;
   static constexpr int size_class_bits = 2;
+#endif
 
   static constexpr int root_shift       = 0;
   static constexpr int nb0_shift        = root_shift + root_bits;
@@ -506,6 +587,12 @@ struct molt_descriptor_t {
   static constexpr uint64_t height_mask     = (uint64_t{1} << height_bits) - 1;
   static constexpr uint64_t size_class_mask = (uint64_t{1} << size_class_bits) - 1;
 
+  // NOTE 2026-10-02: the field must hold every ladder code AND the overflow
+  // flag that sits one past the top of the ladder. This is the assert that
+  // fails first if a class is ever added without widening the field.
+  static_assert(molt_overflow_size_class <= size_class_mask,
+                "the size_class field must hold every class plus the overflow code");
+
   // The all-ones root is the empty-vertex sentinel (item 18). It is never a real
   // unit, which is why max_units is that value rather than one past it: a pool of
   // max_units blocks uses indices 0 .. max_units-1 and never collides.
@@ -516,7 +603,17 @@ struct molt_descriptor_t {
 
   // 4 EiB. This is not a budget, it is the address space less the two bits the
   // shape costs; there is nothing to check at build time (decision A3).
+  //
+  // NOTE 2026-10-02: the unit halves under MOLT_16B_LEAF and so does this, to
+  // 64 GiB. Written as a literal rather than as geometry::unit_bytes because
+  // molt_descriptor_t is not templated and cannot reach the geometry; the
+  // static_assert in molt_pool_limits_t is the one that holds the two
+  // together for real. ORIGINAL: max_units * 32.
+#ifdef MOLT_16B_LEAF
+  static constexpr uint64_t max_pool_bytes = max_units * 16;
+#else
   static constexpr uint64_t max_pool_bytes = max_units * 32;
+#endif
 
   // The tallest tree the pool above can hold, at the smallest fanout any
   // instantiation uses (8). height_bits must exceed this or the field, not the
@@ -559,7 +656,10 @@ static_assert(alignof(molt_descriptor_t) == 8, "each lane must be independently 
  * obvious places to record which meaning applies are all unusable:
  *
  *   - `size_class` cannot say it. All four of its values are taken: 0, 1 and 2
- *     are the block classes and 3 is molt_overflow_size_class.
+ *     are the block classes and 3 is molt_overflow_size_class. (Under
+ *     MOLT_16B_LEAF the field is three bits and 0..3 are the classes with 4
+ *     the overflow code, so the argument is unchanged: widening the field for
+ *     a class leaves no value spare for a meaning.)
  *   - No field of lane 1 can say it, whatever its width. For an inline vertex
  *     every bit of lane 1 is key data, so writing a marker into `root`, `nb0`,
  *     `height` or `size_class` would corrupt a neighbour id, and reading one
@@ -919,7 +1019,7 @@ static_assert(molt_partitioned_height <= molt_descriptor_t::max_height,
               "the marker must fit the height field");
 
 // levels are encoded in the same spare heights the marker came from, as
-// 32 - height, so 31 keeps meaning one level. Insert must refuse a twelfth.
+// 32 - height, so 31 keeps meaning one level.
 //
 // FIXME: consolidate this encoding so the level count ASCENDS FROM 0 — 0 means
 // one level, 1 means two — instead of descending from 31. The field is the right
@@ -929,7 +1029,33 @@ static_assert(molt_partitioned_height <= molt_descriptor_t::max_height,
 // heights happened to leave over. Move the discriminator into `size_class`,
 // which a partitioned vertex does not use, and this becomes a bit test, the
 // levels read directly, and molt_max_levels stops being an artifact.
-inline constexpr uint32_t molt_max_levels = 11;
+inline constexpr uint32_t molt_level_codes = 11;
+
+// NOTE 2026-10-02: >11-LEVEL SUPPORT, runtime-gated by molt_graph_t::allow_deep_levels.
+// The height field encodes a level count as `32 - height` across the eleven codes at
+// heights 21..31, so inline it reaches 11. When a graph ALLOWS deep levels the top
+// code (molt_levels_elsewhere, height 21) stops meaning "eleven" and becomes a
+// SENTINEL: the real count lives in a uint8 side store keyed by the vertex's head
+// row (molt_growth_view_t::deep), and the ten remaining codes at heights 22..31 carry
+// counts 1..10 directly. A graph that does NOT allow deep levels never publishes the
+// sentinel, so `32 - height` keeps its original meaning, the store is never allocated
+// and height 21 still reads as eleven inline levels. ORIGINAL: molt_max_levels =
+// molt_level_codes, with no side store.
+inline constexpr uint32_t molt_max_inline_levels = molt_level_codes - 1;  // 10 (deep levels on)
+inline constexpr uint32_t molt_levels_elsewhere  = molt_level_codes;      // 11, the sentinel code
+
+// The hard ceiling once deep levels are allowed, and it is 16 rather than the side
+// store's 255 because the overflow word's LEVEL SET is one uint16_t bit per level
+// (molt_probe.cuh) and molt_level_buckets doubles capacity per level, so a sixteenth
+// level would take 2^15x the degree. A graph without deep levels is still bounded by
+// molt_level_codes; the publish cap picks the right one at runtime.
+inline constexpr uint32_t molt_max_levels = 16;
+
+static_assert(molt_max_levels <= 16,
+              "the overflow word's level set is one uint16_t bit per level (molt_probe.cuh), "
+              "so the level cap cannot exceed 16");
+static_assert(molt_levels_elsewhere == molt_level_codes && molt_max_inline_levels < molt_level_codes,
+              "the sentinel must be the top height code and inline levels must stop below it");
 
 /**
  * @brief Slots in one growth row, the last of which is a continuation.
@@ -955,16 +1081,17 @@ inline constexpr uint32_t molt_row_levels = molt_row_slots - 1;
 
 static_assert(molt_row_levels >= 1, "a row must name at least one level");
 
-static_assert(molt_partitioned_height + 1 - molt_max_levels >
+static_assert(molt_partitioned_height + 1 - molt_level_codes >
                 molt_descriptor_t::max_height_needed,
               "the level encoding must not reach a height the geometry can produce");
 
 __host__ __device__ constexpr bool molt_is_partitioned(uint32_t height)
 {
-  return height >= molt_partitioned_height + 1 - molt_max_levels;
+  return height >= molt_partitioned_height + 1 - molt_level_codes;
 }
 
-// undefined unless molt_is_partitioned(height)
+/// The level count a partitioned vertex's height encodes. Undefined unless
+/// molt_is_partitioned(height).
 __host__ __device__ constexpr uint32_t molt_partition_levels(uint32_t height)
 {
   return molt_partitioned_height + 1 - height;
@@ -1279,6 +1406,13 @@ struct molt_growth_view_t {
   molt_level_t const* rows{};
   uint32_t stride{molt_row_slots};
 
+  // NON-NULL ONLY WHEN THE GRAPH ALLOWS DEEP LEVELS and insert has pushed a vertex
+  // past what the height field encodes inline. Keyed by the vertex's head row, it
+  // holds the true level count for any vertex whose height carries the sentinel code
+  // (molt_levels_elsewhere). A null pointer IS the off switch: levels_at then never
+  // indexes it and `32 - height` keeps its original meaning. See molt_max_levels.
+  uint8_t const* deep{};
+
   // THE ROW IS THE ROOT, and there is no index array any more. A vertex has a
   // row exactly when it has more than one level, which the height already says,
   // so the two meanings of `root` never overlap: at one level it is level 0's
@@ -1300,6 +1434,26 @@ struct molt_growth_view_t {
     return rows[r * stride + i];
   }
 
+  /// @p height's level count. For a graph without deep levels this is just
+  /// `32 - height` and @p r is unused; when the height carries the sentinel code
+  /// the count lives in the side store, keyed by the head row @p r.
+  ///
+  /// A STORED COUNT IS ALWAYS > molt_max_inline_levels, because that is the only
+  /// condition under which publish writes one, so 0 is free to mean "never written".
+  /// That lets a vertex the build left at the top inline code (height 21, no store
+  /// entry) coexist with a deep graph: its byte reads 0 and the count falls back to
+  /// `32 - height`, which is the same eleven. The null test handles a graph with no
+  /// store at all. Both guards matter: the second is what keeps a build-made count
+  /// from being read as a sentinel once the store exists.
+  __host__ __device__ uint32_t levels_at(uint32_t height, uint64_t r) const
+  {
+    auto const code = molt_partition_levels(height);
+    if (deep != nullptr && code == molt_levels_elsewhere) {
+      auto const stored = static_cast<uint32_t>(deep[r]);
+      return stored != 0u ? stored : code;
+    }
+    return code;
+  }
 };
 
 /**
@@ -1614,6 +1768,29 @@ __host__ __device__ constexpr T molt_ceil_div(T a, T b)
 
 }  // namespace detail
 
+/// NOTE 2026-10-02: the smallest class a vertex may be placed in.
+///
+/// Without MOLT_16B_LEAF this is 0, the 32 B class, for everyone, which is the
+/// behaviour that shipped. With it, class 0 is the new 16 B block and it is
+/// offered only to runs with partitioning on, so an unpartitioned run starts
+/// at class 1 and still sees 32/64/128 exactly as before.
+///
+/// IT IS THE RUN AND NOT THE VERTEX that the flag refers to. A single-leaf
+/// vertex is never itself partitioned — molt_shape_of returns before the
+/// partition branch for anything that fits one leaf — so this is not asking
+/// whether this vertex hashes, it is asking whether the graph was built with
+/// the partitioned read path, which is the configuration the 16 B class was
+/// measured under.
+__host__ __device__ constexpr uint32_t molt_min_leaf_class(bool partition)
+{
+#ifdef MOLT_16B_LEAF
+  return partition ? 0u : 1u;
+#else
+  (void)partition;
+  return 0u;
+#endif
+}
+
 template <typename vertex_t, typename edge_t>
 __host__ __device__ constexpr molt_shape_t molt_shape_of(edge_t degree,
                                                          bool inline_low_degree = false,
@@ -1630,7 +1807,15 @@ __host__ __device__ constexpr molt_shape_t molt_shape_of(edge_t degree,
   }
 
   // smallest class that fits, and one leaf is the whole vertex (item 33)
-  for (uint32_t c = 0; c < geometry::num_size_classes; ++c) {
+  //
+  // NOTE 2026-10-02: the search starts at molt_min_leaf_class(partition)
+  // rather than at 0. With MOLT_16B_LEAF the bottom of the ladder is the 16 B
+  // class, and it is reserved for runs with partitioning on, so an unpartitioned
+  // run must step over it and take the 32 B class as its smallest. The class
+  // ladder is compile-time and this gate is runtime, which is the only way to
+  // have the option default ON without changing what a `--partition 0` run
+  // allocates. ORIGINAL: for (uint32_t c = 0; ...
+  for (uint32_t c = molt_min_leaf_class(partition); c < geometry::num_size_classes; ++c) {
     if (static_cast<uint64_t>(degree) <= static_cast<uint64_t>(geometry::class_slots(c))) {
       return molt_shape_t{1, 0, 1, static_cast<uint8_t>(c)};
     }
@@ -1734,21 +1919,41 @@ struct molt_class_layout_t {
   molt_unit_t internal_base{};
 };
 
+/// NOTE 2026-10-02: takes the leaf counts as one array indexed BY CLASS,
+/// rather than as three named parameters.
+///
+/// It used to read (num_leaves_128, num_internal, num_leaves_64,
+/// num_leaves_32) and write units[2], units[1], units[0] by hand, which says
+/// "three classes" four times in six lines and cannot express a fourth. The
+/// top class is now named multi_leaf_class instead of 2, and every other class
+/// is one line of a loop, so adding or removing a class changes nothing here.
+///
+/// ORIGINAL:
+///   layout.internal_base = class_units(2) * num_leaves_128;
+///   layout.units[2]      = layout.internal_base + node_units * num_internal;
+///   layout.units[1]      = class_units(1) * num_leaves_64;
+///   layout.units[0]      = class_units(0) * num_leaves_32;
 template <typename vertex_t, typename edge_t>
-__host__ __device__ constexpr molt_class_layout_t molt_class_layout(molt_unit_t num_leaves_128,
-                                                                   molt_unit_t num_internal,
-                                                                   molt_unit_t num_leaves_64,
-                                                                   molt_unit_t num_leaves_32)
+__host__ __device__ constexpr molt_class_layout_t molt_class_layout(
+  molt_unit_t const* num_leaves_by_class, molt_unit_t num_internal)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
 
   molt_class_layout_t layout{};
 
-  layout.internal_base = static_cast<molt_unit_t>(geometry::class_units(2)) * num_leaves_128;
-  layout.units[2] =
+  auto constexpr top = geometry::multi_leaf_class;
+
+  // Leaves first, then the internal nodes, inside the top class only. That
+  // sub-ordering is the one rule left; see the comment above.
+  layout.internal_base =
+    static_cast<molt_unit_t>(geometry::class_units(top)) * num_leaves_by_class[top];
+  layout.units[top] =
     layout.internal_base + static_cast<molt_unit_t>(geometry::node_units) * num_internal;
-  layout.units[1] = static_cast<molt_unit_t>(geometry::class_units(1)) * num_leaves_64;
-  layout.units[0] = static_cast<molt_unit_t>(geometry::class_units(0)) * num_leaves_32;
+
+  for (uint32_t c = 0; c < geometry::num_size_classes; ++c) {
+    if (c == top) { continue; }
+    layout.units[c] = static_cast<molt_unit_t>(geometry::class_units(c)) * num_leaves_by_class[c];
+  }
 
   for (uint32_t c = 0; c < geometry::num_size_classes; ++c) {
     layout.chunks[c] = detail::molt_ceil_div(
@@ -1993,13 +2198,21 @@ class molt_pool_t {
   // words in one chunk, so a chunk is exactly geometry::chunk_bytes
   static constexpr size_t chunk_words = geometry::chunk_bytes / sizeof(vertex_t);
 
+  // NOTE 2026-10-02: one more initializer under MOLT_16B_LEAF, and `zeros` is
+  // value-initialized rather than spelled out. rmm::device_uvector has no
+  // default constructor, so a std::array of them has to name every element and
+  // the list is the one place the class count cannot be a loop.
+  // ORIGINAL: three initializers, and `zeros[molt_num_size_classes] = {0, 0, 0}`.
   explicit molt_pool_t(raft::handle_t const& handle)
     : chunk_bases_{{rmm::device_uvector<vertex_t*>(0, handle.get_stream()),
                     rmm::device_uvector<vertex_t*>(0, handle.get_stream()),
+#ifdef MOLT_16B_LEAF
+                    rmm::device_uvector<vertex_t*>(0, handle.get_stream()),
+#endif
                     rmm::device_uvector<vertex_t*>(0, handle.get_stream())}},
       bump_(molt_num_size_classes, handle.get_stream())
   {
-    uint64_t const zeros[molt_num_size_classes] = {0, 0, 0};
+    uint64_t const zeros[molt_num_size_classes]{};
     raft::update_device(bump_.data(), zeros, molt_num_size_classes, handle.get_stream());
   }
 
@@ -2417,7 +2630,8 @@ class molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu, std::enable_if
       descriptors_(0, handle.get_stream()),
       pool_(handle),
       growth_rows_(0, handle.get_stream()),
-      ov_words_(0, handle.get_stream())
+      ov_words_(0, handle.get_stream()),
+      deep_levels_(0, handle.get_stream())
   {
   }
 
@@ -2465,7 +2679,8 @@ class molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu, std::enable_if
   molt_growth_view_t growth_view() const
   {
     return molt_growth_view_t{growth_rows_.size() == 0 ? nullptr : growth_rows_.data(),
-                              molt_row_slots};
+                              molt_row_slots,
+                              deep_levels_.size() == 0 ? nullptr : deep_levels_.data()};
   }
 
   rmm::device_uvector<molt_level_t>& growth_rows() { return growth_rows_; }
@@ -2573,11 +2788,32 @@ class molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu, std::enable_if
   bool has_batch_delete() const { return has_batch_delete_; }
   void set_has_batch_delete(bool b) { has_batch_delete_ = b; }
 
+  /**
+   * @brief May insert carry a vertex's level count past what the height field encodes?
+   *
+   * INSERT-TIME INTENT, carried on the graph like has_cyclic: the flag is set at
+   * creation while the only code that acts on it runs in insert. Off, the cap is
+   * molt_level_codes and the side store is never touched, so the graph is byte-for-byte
+   * the original. On, insert publishes the sentinel height (molt_levels_elsewhere) for
+   * any vertex past molt_max_inline_levels and stores the true count in deep_levels_,
+   * raising the cap to molt_max_levels. Safe to flip on an empty graph; flipping it on a
+   * populated one only changes what FUTURE spills may do. See molt_growth_view_t::deep.
+   */
+  bool allow_deep_levels() const { return allow_deep_levels_; }
+  void set_allow_deep_levels(bool d) { allow_deep_levels_ = d; }
+
+  /// The true level count of every vertex whose height carries the sentinel, keyed by
+  /// its head row. Empty unless allow_deep_levels is on and insert grew a vertex past
+  /// molt_max_inline_levels; molt_insert_edges owns resizing it. See molt_growth_view_t::deep.
+  rmm::device_uvector<uint8_t>& deep_levels() { return deep_levels_; }
+  rmm::device_uvector<uint8_t> const& deep_levels() const { return deep_levels_; }
+
  private:
   rmm::device_uvector<molt_descriptor_t> descriptors_;
   molt_pool_t<vertex_t, edge_t> pool_;
   rmm::device_uvector<molt_level_t> growth_rows_;
   rmm::device_uvector<uint16_t> ov_words_;
+  rmm::device_uvector<uint8_t> deep_levels_;
   bool inline_low_degree_{false};
   bool has_partitioned_{false};
   bool has_iceberg_{false};
@@ -2587,6 +2823,7 @@ class molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu, std::enable_if
   bool has_batch_delete_{false};
   bool has_morton_{false};
   bool has_directory_{false};
+  bool allow_deep_levels_{false};
 
   // both always std::nullopt on MOLT; see molt_graph_meta_t::segment_offsets
   std::optional<std::vector<vertex_t>> segment_offsets_{};

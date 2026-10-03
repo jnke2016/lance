@@ -89,9 +89,19 @@ __device__ void molt_insert_need(uint32_t height, int n_run, uint64_t* need)
   auto const leaves = keys / geometry::max_slots + 3;
   auto const nodes  = static_cast<uint64_t>(height) + leaves + 4;
 
-  need[0] = geometry::class_units(0);
-  need[1] = geometry::class_units(1);
-  need[2] = (leaves + nodes) * geometry::node_units;
+  // NOTE 2026-10-02: a loop over the small classes rather than need[0] and
+  // need[1] by hand, and the node class named rather than written as 2. A
+  // source takes at most one block from any one small class, because a vertex
+  // that ends at height 1 takes exactly one leaf and that leaf is in exactly
+  // one class, so the per-class charge is one block whatever the ladder is.
+  // ORIGINAL:
+  //   need[0] = geometry::class_units(0);
+  //   need[1] = geometry::class_units(1);
+  //   need[2] = (leaves + nodes) * geometry::node_units;
+  for (uint32_t c = 0; c < geometry::multi_leaf_class; ++c) {
+    need[c] = geometry::class_units(c);
+  }
+  need[geometry::multi_leaf_class] = (leaves + nodes) * geometry::node_units;
 }
 
 /// Count @p need against a class ceiling. Overshoot is handed straight back, so

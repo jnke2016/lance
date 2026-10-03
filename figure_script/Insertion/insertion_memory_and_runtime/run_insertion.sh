@@ -30,12 +30,16 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # name differs per machine, and the path was one specific checkout.
 # CONTAINER=<one specific machine's container name>
 # BUILD=/one/specific/checkout/IPDPS/dynamic_datastructure_baselines/LANCE/cpp/build
-CONTAINER="${LANCE_CONTAINER:-}"
-if [ -z "${CONTAINER}" ]; then
-  echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
-  echo "  export LANCE_CONTAINER=my-container" >&2
-  exit 2
-fi
+# NOTE 2026-10-02: the container falls back to a default instead of refusing
+# to start, so that the common case needs no exports. LANCE_CONTAINER still
+# overrides it, as LANCE_CONDA_ENV overrides the env. ORIGINAL:
+#   CONTAINER="${LANCE_CONTAINER:-}"
+#   if [ -z "${CONTAINER}" ]; then
+#     echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
+#     echo "  export LANCE_CONTAINER=my-container" >&2
+#     exit 2
+#   fi
+CONTAINER="${LANCE_CONTAINER:-lucid_burnell}"
 CONDA_ENV="${LANCE_CONDA_ENV:-ppopp-dynamic-graph}"
 # A missing environment is not a soft failure. conda activate returns 0 for a
 # name that does not exist, so cmake and nvcc then resolve to nothing, the
@@ -48,7 +52,21 @@ if ! docker exec "${CONTAINER}" bash -lc \
   echo "  export LANCE_CONDA_ENV=<your env>" >&2
   exit 2
 fi
-DEVICE=6
+# NOTE 2026-10-02: every baseline ran serially on one pinned device. The same
+# four groups the update study uses are adopted here instead, so a sweep is
+# four-wide and no two baselines ever share a device at once. GUNROCK_BIGPOOL
+# sits with GUNROCK because the two are the same binary at two pool sizes and
+# must never be resident together. DEVICE is still the variable run_case
+# reads; sweep_baseline assigns it per baseline inside its own subshell.
+# ORIGINAL:
+#   DEVICE=6
+declare -A GPU=( [MOLT]=0 [HORNET]=0 [GPMA]=1 [LPMA]=1 [CUSTINGER]=2 \
+                 [FAIMGRAPH]=2 [GUNROCK]=3 [GUNROCK_BIGPOOL]=3 )
+GROUP0="MOLT HORNET"
+GROUP1="GPMA LPMA"
+GROUP2="CUSTINGER FAIMGRAPH"
+GROUP3="GUNROCK GUNROCK_BIGPOOL"
+DEVICE=0
 # Three levels up from figure_script/<experiment>/<dir> is the repository
 # root. The container mounts that root at the identical path, so an absolute
 # path resolved here is valid inside as well.
@@ -115,6 +133,12 @@ CAP=120
 # runs into the tens of minutes.
 CAP_FAIMGRAPH=600
 
+# NOTE 2026-10-02: on top of the per-run caps above, each baseline gets a single
+# 1 hr TOTAL wall-clock budget across its whole sweep. sweep_baseline sets a
+# deadline; run_case clamps each run's timeout to the time left and skips once
+# the hour is gone. The per-run caps still bound any single attempt.
+CAP_TOTAL=3600
+
 # LANCE build flags, stated here rather than left to the benchmark's defaults;
 # see the memory-footprint runner for why. Recorded in the output line.
 #
@@ -155,7 +179,7 @@ CAP_FAIMGRAPH=600
 #
 # The cost is insertion time, roughly 2x, and almost all of it comes from
 # partition rather than iceberg.
-LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool"
+LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool"
 
 # STREAMING. At 0 every cell inserts its batch in one call, which is the
 # one-shot protocol and what INSERT lines report. Above 0 the batch is cut
@@ -288,7 +312,11 @@ while [ $# -gt 0 ]; do
     # re-measured without disturbing cells that are already correct.
     # collect.py keys on (baseline, scale, percentage) and a later log wins,
     # so a partial rerun supersedes rather than duplicates.
-    --baselines) ONLY="$2"; shift 2 ;;
+    # NOTE 2026-10-02: --only is the name every other runner uses, so it is
+    # the name here too. --baselines still works, since it is what the logs
+    # and the notes in this file were written against.
+    # ORIGINAL: --baselines) ONLY="$2"; shift 2 ;;
+    --only|--baselines) ONLY="$2"; shift 2 ;;
     --repeats)            REPEATS="$2"; shift 2 ;;
     --stream_windows)     STREAM_WINDOWS="$2"; shift 2 ;;
     --stream_hot)         STREAM_HOT="$2"; shift 2 ;;
@@ -445,6 +473,15 @@ run_case() {
   local bench="$1"; shift
   local cap="${CAP}"
   [ "${bench}" = "FAIMGRAPH" ] && cap="${CAP_FAIMGRAPH}"
+  # NOTE 2026-10-02: clamp to the baseline's remaining 1 hr total budget.
+  if [ -n "${__deadline:-}" ]; then
+    local __rem=$(( __deadline - $(date +%s) ))
+    if [ ${__rem} -le 0 ]; then
+      echo "rc_${bench}=budget" >> "${LOG}"
+      return
+    fi
+    [ ${cap} -gt ${__rem} ] && cap=${__rem}
+  fi
   local stream=""
   # NOTE 2026-10-01: --stream_shape appended. ORIGINAL:
   #   stream="--stream_windows ${STREAM_WINDOWS} --stream_hot ${STREAM_HOT} --stream_order ${STREAM_ORDER}"
@@ -462,12 +499,46 @@ run_case() {
 # NOTE 2026-10-01: the R-MAT ladder and the real-world pass are now the body
 # of this function rather than top-level code, so the arrival loop at the
 # bottom can run them once per model. Nothing inside is changed.
-sweep_one() {
+#
+# NOTE 2026-10-02: it now runs ONE baseline, into ITS OWN log, on ITS OWN
+# device, because baselines run in parallel and appending them all to one file
+# would interleave the `----- baseline ...` blocks into nonsense. The loops
+# below are otherwise untouched: the per-baseline filter replaces the --only
+# filter, since the launcher already honours --only when it builds its list.
+# ORIGINAL: sweep_one() took no arguments and wrote to the shared ${LOG}.
+sweep_baseline() {
+local THIS="$1"
+DEVICE="$2"
+local tag="$3"
+LOG="${HERE}/logs/sweep_${tag}${THIS}_${STAMP}.log"
+# NOTE 2026-10-02: one 1 hr TOTAL wall-clock budget per baseline, spanning BOTH
+# arrival models. The arrival loop at the bottom calls this function once per
+# model (I1, then I2), so a per-call local would give each model its own hour
+# (2 h per baseline). The deadline is therefore persisted in a per-baseline file
+# keyed by this run's STAMP: the first model creates it, the second reads the
+# same value, so I1+I2 together share the one hour.
+local __dlf="${HERE}/logs/.deadline_${THIS}_${STAMP}"
+local __deadline
+if [ -s "${__dlf}" ]; then
+  __deadline=$(cat "${__dlf}")
+else
+  __deadline=$(( $(date +%s) + CAP_TOTAL ))
+  echo "${__deadline}" > "${__dlf}"
+fi
+
+{
+  echo "# $(date -Is)  container=${CONTAINER}  env=${CONDA_ENV}  device=${DEVICE}  cap=${CAP}s/${CAP_FAIMGRAPH}s(fg)  repeats=${REPEATS}/${REPEATS_CUSTINGER}(cust)/${REPEATS_FAIMGRAPH}(fg)  figure=${FIGURE:-none} arrival=${ARRIVAL:-none}  stream_windows=${STREAM_WINDOWS} stream_hot=${STREAM_HOT} stream_order=${STREAM_ORDER} stream_shape=${STREAM_SHAPE} batch_gamma=${BATCH_GAMMA}  baselines=${THIS}"
+  docker exec "${CONTAINER}" bash -lc \
+    "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader -i ${DEVICE}"
+} >> "${LOG}" 2>&1
 
 for s in ${SCALES}; do
   lf="$(gunrock_load_factor_for_scale "${s}")"
   for b in $(baselines_for_scale "${s}") GUNROCK_BIGPOOL; do
-    if [ -n "${ONLY}" ] && ! echo " ${ONLY} " | grep -q " ${b} "; then continue; fi
+    # NOTE 2026-10-02: one baseline per call now; the launcher applied --only.
+    # ORIGINAL:
+    #   if [ -n "${ONLY}" ] && ! echo " ${ONLY} " | grep -q " ${b} "; then continue; fi
+    [ "${b}" = "${THIS}" ] || continue
     # GUNROCK_BIGPOOL is opt-in: it never joins a sweep that did not name it.
     if [ "${b}" = "GUNROCK_BIGPOOL" ] && [ -z "${ONLY}" ]; then continue; fi
     for p in ${PCTS}; do
@@ -518,7 +589,9 @@ if [ -n "${GRAPH_DIR}" ]; then
     [ -f "${f}" ] || continue
     g="$(basename "${f}")"
     for b in MOLT HORNET CUSTINGER FAIMGRAPH GUNROCK GPMA LPMA; do
-      if [ -n "${ONLY}" ] && ! echo " ${ONLY} " | grep -q " ${b} "; then continue; fi
+      # NOTE 2026-10-02: see the R-MAT loop above. ORIGINAL:
+      #   if [ -n "${ONLY}" ] && ! echo " ${ONLY} " | grep -q " ${b} "; then continue; fi
+      [ "${b}" = "${THIS}" ] || continue
       for p in ${PCTS}; do
         reps="${REPEATS}"
         [ "${b}" = "FAIMGRAPH" ]  && reps="${REPEATS_FAIMGRAPH}"
@@ -537,28 +610,56 @@ if [ -n "${GRAPH_DIR}" ]; then
   done
 fi
 
-}   # sweep_one
+echo "SWEEPDONE" >> "${LOG}"
+}   # sweep_baseline
 
-# ONE SWEEP PER ARRIVAL MODEL, each into its own log. With no --figure and no
+# A group is a device: its baselines run one after the other on it, never
+# together, so a row is never measured on a device that is serving someone
+# else. Groups run in parallel.
+run_group() {
+  local dev="$1"; shift
+  for b in "$@"; do
+    sweep_baseline "${b}" "${dev}" "${_tag}"
+    echo "${b} done on device ${dev}"
+  done
+}
+
+# ONE SWEEP PER ARRIVAL MODEL, and the models run one after the other rather
+# than together: each wants all four device groups. With no --figure and no
 # --arrivals the list is a single unnamed entry, which runs exactly once with
-# whatever the stream flags say and names the log the way it always was.
+# whatever the stream flags say.
+#
+# NOTE 2026-10-02: --only spreads instead of serialising. The four groups pair
+# baselines so a FULL sweep fits on four devices, and that is unchanged and
+# still the default. A sweep narrowed to a subset used to inherit the pairing,
+# so `--only "MOLT HORNET"` ran two baselines one after the other on one
+# device while the rest sat idle. A named subset now gets a device each.
 for _arr in ${ARRIVALS:-_}; do
   if [ "${_arr}" = "_" ]; then
-    LOG="${HERE}/logs/sweep_${STAMP}.log"
+    ARRIVAL=""
+    _tag=""
   else
     apply_arrival "${_arr}"
-    LOG="${HERE}/logs/sweep_figure${FIGURE:-x}_${_arr}_${STAMP}.log"
+    ARRIVAL="${_arr}"
+    _tag="figure${FIGURE:-x}_${_arr}_"
   fi
 
-  {
-    echo "# $(date -Is)  container=${CONTAINER}  env=${CONDA_ENV}  device=${DEVICE}  cap=${CAP}s/${CAP_FAIMGRAPH}s(fg)  repeats=${REPEATS}/${REPEATS_CUSTINGER}(cust)/${REPEATS_FAIMGRAPH}(fg)  figure=${FIGURE:-none} arrival=${_arr}  stream_windows=${STREAM_WINDOWS} stream_hot=${STREAM_HOT} stream_order=${STREAM_ORDER} stream_shape=${STREAM_SHAPE} batch_gamma=${BATCH_GAMMA}  baselines=${ONLY:-all}"
-    docker exec "${CONTAINER}" bash -lc \
-      "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader -i ${DEVICE}"
-  } >> "${LOG}" 2>&1
-
-  sweep_one
-
-  echo "SWEEPDONE" >> "${LOG}"
-  echo "log: ${LOG}"
+  if [ -n "${ONLY}" ]; then
+    _d=0
+    for _b in ${ONLY}; do
+      if [ -z "${GPU[${_b}]+x}" ]; then
+        echo "unknown baseline in --only: ${_b}" >&2
+        exit 2
+      fi
+      run_group "${_d}" "${_b}" &
+      _d=$((_d + 1))
+    done
+  else
+    run_group 0 ${GROUP0} &
+    run_group 1 ${GROUP1} &
+    run_group 2 ${GROUP2} &
+    run_group 3 ${GROUP3} &
+  fi
+  wait
 done
-python3 "${HERE}/collect.py" "${HERE}"
+echo "logs: ${HERE}/logs/sweep_*${STAMP}.log"

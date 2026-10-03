@@ -56,6 +56,27 @@ using geometry64 = cugraph::molt_geometry_t<int64_t, int64_t>;
 using descriptor = cugraph::molt_descriptor_t;
 using unit_t     = cugraph::molt_unit_t;
 
+// NOTE 2026-10-02: the three classes this file was written around, named by
+// their SIZE instead of by their index.
+//
+// MOLT_16B_LEAF inserts a 16 B class at the bottom of the ladder, and since
+// `class_bytes(c) = unit_bytes << c` makes the ladder ascend with the index,
+// every class above the new one shifts up by one. With the option off these
+// are 0, 1 and 2 and every expectation below is the one that shipped; with it
+// on they are 1, 2 and 3 and the expectations say the same thing about the
+// same blocks. Writing them as literals would have made this file assert the
+// ladder's length in about forty places.
+static constexpr uint32_t c128 = geometry::multi_leaf_class;
+static constexpr uint32_t c64  = c128 - 1;
+static constexpr uint32_t c32  = c128 - 2;
+
+// The 32 B class is the smallest an unpartitioned vertex may be placed in,
+// which is what makes every unpartitioned expectation below unchanged by the
+// option. molt_shape_of defaults `partition` to false, and that default is
+// what the rows in test_shape exercise.
+static_assert(c32 == cugraph::molt_min_leaf_class(false),
+              "an unpartitioned vertex must start at the 32 B class");
+
 // ---------------------------------------------------------------------------
 // 1. geometry
 // ---------------------------------------------------------------------------
@@ -66,21 +87,41 @@ using unit_t     = cugraph::molt_unit_t;
 // (requirement 134). The powers of two are the point rather than a coincidence —
 // a degree-16 vertex now fits a 64 B leaf instead of a 128 B one, and a degree-32
 // vertex fits ONE leaf at height 1 instead of two leaves under an internal node.
-static_assert(geometry::words_per_unit == 8);
-static_assert(geometry::class_slots(0) == 8);
-static_assert(geometry::class_slots(1) == 16);
-static_assert(geometry::class_slots(2) == 32);
-static_assert(geometry::class_units(0) == 1);
-static_assert(geometry::class_units(1) == 2);
-static_assert(geometry::class_units(2) == 4);
+static_assert(geometry::class_slots(c32) == 8);
+static_assert(geometry::class_slots(c64) == 16);
+static_assert(geometry::class_slots(c128) == 32);
 static_assert(geometry::fanout == 16);
 static_assert(geometry::max_slots == 32);
-static_assert(geometry::node_units == 4);
 
+// The ladder doubles, the bottom class is one unit, and an internal node is
+// exactly one block of the top class. Those three hold whatever the unit size
+// is, and together they pin every class_units value without naming one.
+static_assert(geometry::class_units(0) == 1);
+static_assert(geometry::class_units(c64) == 2 * geometry::class_units(c32));
+static_assert(geometry::class_units(c128) == 2 * geometry::class_units(c64));
+static_assert(geometry::class_units(c128) == geometry::node_units);
+
+// NOTE 2026-10-02: the unit halves under MOLT_16B_LEAF, so the counts that
+// are stated in units rather than in slots move with it.
+#ifdef MOLT_16B_LEAF
+static_assert(geometry::unit_bytes == 16);
+static_assert(geometry::words_per_unit == 4);
+static_assert(geometry::node_units == 8);
+static_assert(geometry64::words_per_unit == 2);
+// the new class itself, which exists only under the option
+static_assert(geometry::class_slots(0) == 4);
+static_assert(geometry::class_bytes(0) == 16);
+static_assert(geometry64::class_slots(0) == 2);
+#else
+static_assert(geometry::unit_bytes == 32);
+static_assert(geometry::words_per_unit == 8);
+static_assert(geometry::node_units == 4);
 static_assert(geometry64::words_per_unit == 4);
-static_assert(geometry64::class_slots(0) == 4);
-static_assert(geometry64::class_slots(1) == 8);
-static_assert(geometry64::class_slots(2) == 16);
+#endif
+
+static_assert(geometry64::class_slots(c32) == 4);
+static_assert(geometry64::class_slots(c64) == 8);
+static_assert(geometry64::class_slots(c128) == 16);
 static_assert(geometry64::fanout == 8);
 
 // A leaf must not exceed a warp, so that one lane per slot still works. 32 is the
@@ -157,19 +198,24 @@ void test_shape()
   // one. That is the point of the change rather than a side effect: d=8 keeps a
   // 32 B leaf instead of taking a 64 B one, d=16 keeps 64 B instead of 128 B, and
   // d=32 is ONE leaf at height 1 instead of two leaves under an internal node.
+  // NOTE 2026-10-02: the class column is c32/c64/c128 rather than 0/1/2. These
+  // rows all use the default `partition = false`, so the 16 B class is not on
+  // offer and the smallest a vertex can take is still the 32 B one. The
+  // DEGREES are therefore unchanged, which is the point: the option moves the
+  // index of a class, not the degree at which a vertex outgrows it.
   row const rows[] = {
     {0, 0, 0, 0, 0, "empty vertex allocates nothing"},
-    {1, 1, 0, 1, 0, "smallest class that fits"},
-    {8, 1, 0, 1, 0, "class 0 full"},
-    {9, 1, 0, 1, 1, "class 0 overflows to class 1"},
-    {16, 1, 0, 1, 1, "class 1 full"},
-    {17, 1, 0, 1, 2, "class 1 overflows to class 2"},
-    {32, 1, 0, 1, 2, "class 2 full, STILL HEIGHT 1 -- this is the d=32 win"},
-    {33, 2, 1, 2, 2, "one key past a leaf: two leaves need a parent"},
-    {512, 16, 1, 2, 2, "32*16, the largest height-2 vertex"},
-    {513, 17, 3, 3, 2, "17 leaves need 2 nodes, and 2 nodes need a root"},
-    {8192, 256, 17, 3, 2, "32*256, the largest height-3 vertex"},
-    {8193, 257, 20, 4, 2, "257 leaves -> 17 -> 2 -> 1"},
+    {1, 1, 0, 1, c32, "smallest class that fits"},
+    {8, 1, 0, 1, c32, "32 B class full"},
+    {9, 1, 0, 1, c64, "32 B class overflows to 64 B"},
+    {16, 1, 0, 1, c64, "64 B class full"},
+    {17, 1, 0, 1, c128, "64 B class overflows to 128 B"},
+    {32, 1, 0, 1, c128, "128 B class full, STILL HEIGHT 1 -- this is the d=32 win"},
+    {33, 2, 1, 2, c128, "one key past a leaf: two leaves need a parent"},
+    {512, 16, 1, 2, c128, "32*16, the largest height-2 vertex"},
+    {513, 17, 3, 3, c128, "17 leaves need 2 nodes, and 2 nodes need a root"},
+    {8192, 256, 17, 3, c128, "32*256, the largest height-3 vertex"},
+    {8193, 257, 20, 4, c128, "257 leaves -> 17 -> 2 -> 1"},
   };
 
   for (auto const& r : rows) {
@@ -207,11 +253,11 @@ void test_shape()
 
     check(s.height <= descriptor::max_height, "height must fit the height field");
 
-    // multi-leaf vertices are class 2 throughout, so the tree code never sees a
-    // class (item 33)
+    // multi-leaf vertices are the 128 B class throughout, so the tree code
+    // never sees a class (item 33)
     if (s.num_leaves > 1) {
       check_eq<uint32_t>(s.size_class, geometry::multi_leaf_class,
-                         "multi-leaf vertex must be class 2, d=" + std::to_string(d));
+                         "multi-leaf vertex must be the 128 B class, d=" + std::to_string(d));
     }
     // and a single-leaf vertex owns no index
     if (s.height == 1) { check_eq<unit_t>(s.num_internal, 0u, "height 1 owns no internal node"); }
@@ -227,13 +273,13 @@ void test_shape()
     check_eq<uint32_t>(i32_1.height, 0u, "int32 inline: d=1 has no height");
     check_eq<unit_t>(i32_2.num_leaves, 0u, "int32 inline: d=2 allocates no leaf");
     check_eq<uint32_t>(i32_2.height, 0u, "int32 inline: d=2 has no height");
-    check_eq<unit_t>(i32_3.num_leaves, 1u, "int32 inline: d=3 still owns a class-0 leaf");
-    check_eq<uint32_t>(i32_3.size_class, 0u, "int32 inline: d=3 is class 0");
+    check_eq<unit_t>(i32_3.num_leaves, 1u, "int32 inline: d=3 still owns a 32 B leaf");
+    check_eq<uint32_t>(i32_3.size_class, c32, "int32 inline: d=3 is the 32 B class");
 
     auto const i64_1 = cugraph::molt_shape_of<int64_t, int64_t>(1, true);
     auto const i64_2 = cugraph::molt_shape_of<int64_t, int64_t>(2, true);
     check_eq<unit_t>(i64_1.num_leaves, 0u, "int64 inline: d=1 allocates no leaf");
-    check_eq<unit_t>(i64_2.num_leaves, 1u, "int64 inline: d=2 still owns a class-0 leaf");
+    check_eq<unit_t>(i64_2.num_leaves, 1u, "int64 inline: d=2 still owns a 32 B leaf");
 
     check_eq<uint32_t>(cugraph::molt_inline_cap<int32_t>(), 2u, "int32 packs two keys");
     check_eq<uint32_t>(cugraph::molt_inline_cap<int64_t>(), 1u, "int64 packs one key");
@@ -251,12 +297,49 @@ void test_shape()
   auto const s64_5  = cugraph::molt_shape_of<int64_t, int64_t>(5);
   auto const s64_16 = cugraph::molt_shape_of<int64_t, int64_t>(16);
   auto const s64_17 = cugraph::molt_shape_of<int64_t, int64_t>(17);
-  check_eq<uint32_t>(s64_4.size_class, 0u, "int64: d=4 fills class 0");
-  check_eq<uint32_t>(s64_5.size_class, 1u, "int64: d=5 overflows to class 1");
+  check_eq<uint32_t>(s64_4.size_class, c32, "int64: d=4 fills the 32 B class");
+  check_eq<uint32_t>(s64_5.size_class, c64, "int64: d=5 overflows to the 64 B class");
   check_eq<unit_t>(s64_16.num_leaves, 1u, "int64: d=16 is one 16-slot leaf");
   check_eq<uint32_t>(s64_16.height, 1u, "int64: d=16 stays height 1");
   check_eq<unit_t>(s64_17.num_leaves, 2u, "int64: d=17 needs a second leaf");
   check_eq<uint32_t>(s64_17.height, 2u, "int64: two leaves need a parent");
+
+  // NOTE 2026-10-02: the 16 B class, which exists only under MOLT_16B_LEAF and
+  // is offered only to a partitioned run.
+  //
+  // THE SAME DEGREE MUST LAND IN A DIFFERENT CLASS depending on `partition`
+  // alone, and that is the whole of the new behaviour. Everything else about
+  // the vertex is identical: one leaf, height 1, no internal node. The
+  // partitioned path's own classification, for degrees that need a second
+  // leaf, is tested where it is implemented; these are all single-leaf
+  // vertices, which molt_shape_of returns before it reaches the partition
+  // branch at all.
+#ifdef MOLT_16B_LEAF
+  {
+    // 4 keys at int32 is a full 16 B block, 5 is one too many
+    auto const p4 = cugraph::molt_shape_of<vertex_t, edge_t>(4, false, true);
+    auto const p5 = cugraph::molt_shape_of<vertex_t, edge_t>(5, false, true);
+    check_eq<uint32_t>(p4.size_class, 0u, "partitioned: d=4 fills the 16 B class");
+    check_eq<unit_t>(p4.num_leaves, 1u, "partitioned: d=4 is still one leaf");
+    check_eq<uint32_t>(p4.height, 1u, "partitioned: d=4 is still height 1");
+    check_eq<unit_t>(p4.num_internal, 0u, "partitioned: d=4 still owns no index");
+    check_eq<uint32_t>(p5.size_class, c32, "partitioned: d=5 overflows to the 32 B class");
+
+    // and the same degrees without partitioning skip the class entirely
+    check_eq<uint32_t>(cugraph::molt_shape_of<vertex_t, edge_t>(4, false, false).size_class,
+                       c32,
+                       "unpartitioned: d=4 must not take the 16 B class");
+
+    // int64 halves it: 2 keys fill a 16 B block, which is the first degree
+    // above the inline cap of 1
+    check_eq<uint32_t>(cugraph::molt_shape_of<int64_t, int64_t>(2, false, true).size_class,
+                       0u,
+                       "partitioned int64: d=2 fills the 16 B class");
+    check_eq<uint32_t>(cugraph::molt_shape_of<int64_t, int64_t>(3, false, true).size_class,
+                       c32,
+                       "partitioned int64: d=3 overflows to the 32 B class");
+  }
+#endif
 
   // NO CAP: the shape of a hub with a trillion edges must be representable, and
   // the height field must hold it. This is the case every 8 B descriptor and
@@ -281,9 +364,23 @@ void test_descriptor()
   std::printf("  descriptor\n");
 
   static_assert(sizeof(descriptor) == 16, "the descriptor is two 8 B lanes (decision A3)");
+  // NOTE 2026-10-02: the class field takes a third bit under MOLT_16B_LEAF and
+  // nb0 gives it up, so the two widths move together and the sum does not.
+  // The sum is the invariant; the split between nb0 and size_class is the
+  // decision. ORIGINAL: nb0_bits == 25 && size_class_bits == 2.
+#ifdef MOLT_16B_LEAF
+  static_assert(descriptor::root_bits == 32 && descriptor::nb0_bits == 24 &&
+                  descriptor::height_bits == 5 && descriptor::size_class_bits == 3,
+                "lane 1 is root | nb0 | height | size_class and fills 64 bits exactly");
+#else
   static_assert(descriptor::root_bits == 32 && descriptor::nb0_bits == 25 &&
                   descriptor::height_bits == 5 && descriptor::size_class_bits == 2,
                 "lane 1 is root | nb0 | height | size_class and fills 64 bits exactly");
+#endif
+  static_assert(descriptor::root_bits + descriptor::nb0_bits + descriptor::height_bits +
+                    descriptor::size_class_bits ==
+                  64,
+                "and that is the invariant, whatever the split");
   static_assert(descriptor::root_shift + descriptor::root_bits == descriptor::nb0_shift);
   static_assert(descriptor::nb0_shift + descriptor::nb0_bits == descriptor::height_shift);
   static_assert(descriptor::max_units == (1ull << 32) - 1);
@@ -300,9 +397,22 @@ void test_descriptor()
   // The pool ceiling therefore drops from a notional 4 EiB to 137 GB. That is
   // not a new limit: molt_level_t already imposed it and the two asserts above
   // already enforced it. The descriptor has merely stopped pretending otherwise.
+  // NOTE 2026-10-02: the unit halves under MOLT_16B_LEAF and the ceiling with
+  // it, to 68 GB. That is below one 80 GB GPU, so the second assert is the one
+  // that changes meaning: the ceiling is now a real limit on a full device
+  // rather than a notional one, and it is checked against the chunk size
+  // instead. The pool it bounds is MOLT's blocks, not the device, and a graph
+  // large enough to reach it is one no single GPU holds the edges for.
+  // ORIGINAL: max_pool_bytes == ((1ull << 32) - 1) * 32, and >= 80 GB.
+#ifdef MOLT_16B_LEAF
+  static_assert(descriptor::max_pool_bytes == ((1ull << 32) - 1) * 16, "68 GB, the real ceiling");
+  static_assert(descriptor::max_pool_bytes > geometry::chunk_bytes,
+                "the pool ceiling must exceed a single chunk");
+#else
   static_assert(descriptor::max_pool_bytes == ((1ull << 32) - 1) * 32, "137 GB, the real ceiling");
   static_assert(descriptor::max_pool_bytes / (80ull * 1000 * 1000 * 1000) >= 1,
                 "the pool ceiling must still exceed one GPU's memory");
+#endif
 
   // nb0 round-trips, and the sentinel is the only value that does not mean
   // itself.
@@ -389,7 +499,11 @@ void test_descriptor()
     check_eq<unit_t>(cugraph::molt_root(only_height), 0u, "a full height must not touch root");
     check_eq<uint32_t>(cugraph::molt_size_class(only_height), 0u, "nor the class");
 
-    auto const only_class = cugraph::molt_pack_locator(0, 0, 3);
+    // NOTE 2026-10-02: size_class_mask rather than the literal 3, which stops
+    // being "all ones" once the field is three bits wide and would then test
+    // nothing. ORIGINAL: molt_pack_locator(0, 0, 3).
+    auto const only_class =
+      cugraph::molt_pack_locator(0, 0, static_cast<uint32_t>(descriptor::size_class_mask));
     check_eq<unit_t>(cugraph::molt_root(only_class), 0u, "a full class must not touch root");
     check_eq<uint32_t>(cugraph::molt_height(only_class), 0u, "nor height");
   }
@@ -447,26 +561,33 @@ molt_host_build_t host_build(std::vector<edge_t> const& degrees)
   }
 
   // S3 — totals, then the per-class unit and chunk counts
-  unit_t n128 = 0, nint = 0, n64 = 0, n32 = 0;
+  //
+  // NOTE 2026-10-02: one leaf count per class in an array, matching what
+  // molt_class_layout now takes. The branch it replaces tested `size_class ==
+  // 2` and `== 1` and let everything else fall through to the 32 B bucket,
+  // which is exactly the shape of hand-enumeration that a fourth class breaks.
+  // Only a multi-leaf vertex contributes more than one leaf, and a multi-leaf
+  // vertex is always the top class, so the `+= num_leaves` against `+= 1`
+  // split is still a split between the top class and the rest.
+  // ORIGINAL: n128 / nint / n64 / n32, and
+  //   if (s.size_class == 2) n128 += s.num_leaves; else if (...) n64 += 1; else n32 += 1;
+  unit_t leaves_by_class[cugraph::molt_num_size_classes]{};
+  unit_t nint = 0;
   for (auto const& s : out.shape) {
     nint += s.num_internal;
     if (s.height == 0) { continue; }
-    if (s.size_class == 2) {
-      n128 += s.num_leaves;
-    } else if (s.size_class == 1) {
-      n64 += 1;
-    } else {
-      n32 += 1;
-    }
+    leaves_by_class[s.size_class] += (s.size_class == c128) ? s.num_leaves : unit_t{1};
   }
-  out.layout = cugraph::molt_class_layout<vertex_t, edge_t>(n128, nint, n64, n32);
+  out.layout = cugraph::molt_class_layout<vertex_t, edge_t>(leaves_by_class, nint);
 
   // S3 — per-vertex placement, which is four independent exclusive scans. One
   // scan per class plus one for the internal nodes, and no scan feeds another:
   // that is what separate chunk lists buy (decision B2).
   out.leaf_unit.resize(num_vertices);
   out.internal_unit.resize(num_vertices);
-  unit_t rank[3] = {0, 0, 0}, rint = 0;
+  // NOTE 2026-10-02: one rank per class, sized by the ladder. ORIGINAL: unit_t rank[3].
+  unit_t rank[cugraph::molt_num_size_classes]{};
+  unit_t rint = 0;
   for (size_t v = 0; v < num_vertices; ++v) {
     auto const& s = out.shape[v];
 
@@ -478,7 +599,7 @@ molt_host_build_t host_build(std::vector<edge_t> const& degrees)
 
     rint += s.num_internal;
     if (s.height == 0) { continue; }
-    rank[s.size_class] += (s.size_class == 2) ? s.num_leaves : 1;
+    rank[s.size_class] += (s.size_class == c128) ? s.num_leaves : unit_t{1};
   }
 
   // S4 — descriptors
@@ -511,11 +632,11 @@ void test_golden_vector()
     uint32_t height, size_class;
   };
   shape_row const want_shape[] = {
-    {1, 0, 1, 0},   // v0  leaf only, 3 keys in 8 slots
-    {0, 0, 0, 0},   // v1  nothing allocated
-    {3, 1, 2, 2},   // v2  3 leaves fit one internal node
-    {1, 0, 1, 2},   // v3  leaf only
-    {17, 3, 3, 2},  // v4  17 leaves -> 2 internal -> 1 root (was 18 at 31 slots)
+    {1, 0, 1, c32},   // v0  leaf only, 3 keys in 8 slots
+    {0, 0, 0, 0},     // v1  nothing allocated
+    {3, 1, 2, c128},  // v2  3 leaves fit one internal node
+    {1, 0, 1, c128},  // v3  leaf only
+    {17, 3, 3, c128},  // v4  17 leaves -> 2 internal -> 1 root (was 18 at 31 slots)
   };
   for (size_t v = 0; v < degrees.size(); ++v) {
     auto const name = "v" + std::to_string(v);
@@ -531,32 +652,52 @@ void test_golden_vector()
   //
   // One leaf fewer than at 31 slots, and 128 B less pool, because v4's 530 keys
   // need ceil(530/32) = 17 leaves rather than ceil(530/31) = 18 (requirement 134).
-  check_eq<unit_t>(b.layout.internal_base, 84u, "internal nodes follow 21 leaves: 21*4");
-  check_eq<unit_t>(b.layout.units[2], 100u, "128 B class: 84 leaf units + 4 nodes * 4");
-  check_eq<unit_t>(b.layout.units[1], 0u, "no vertex has degree 9..16");
-  check_eq<unit_t>(b.layout.units[0], 1u, "v0 alone is class 0, one unit");
-  check_eq<unit_t>((b.layout.units[2] + b.layout.units[1] + b.layout.units[0]) * 32,
-                   3232u,
-                   "3232 B of blocks, zero padding");
+  // NOTE 2026-10-02: counted in BLOCKS times the block's own size in units,
+  // rather than in the units a 32 B unit gives. Every number below is the one
+  // that shipped when `cu` is 4; under MOLT_16B_LEAF `cu` is 8 and the same
+  // blocks land at twice the unit index, which is what halving the unit means
+  // and is not a change in layout. The byte total is the invariant that does
+  // not move either way, and it is checked as bytes.
+  // ORIGINAL: internal_base 84, units[2] 100, units[0] 1, and `* 32` for bytes.
+  auto const cu = static_cast<unit_t>(geometry::class_units(c128));
+
+  check_eq<unit_t>(b.layout.internal_base, 21 * cu, "internal nodes follow 21 leaves");
+  check_eq<unit_t>(b.layout.units[c128], 25 * cu, "128 B class: 21 leaves then 4 nodes");
+  check_eq<unit_t>(b.layout.units[c64], 0u, "no vertex has degree 9..16");
+  check_eq<unit_t>(b.layout.units[c32],
+                   static_cast<unit_t>(geometry::class_units(c32)),
+                   "v0 alone is the 32 B class, one block");
+  unit_t total_units = 0;
+  for (uint32_t c = 0; c < geometry::num_size_classes; ++c) { total_units += b.layout.units[c]; }
+  check_eq<unit_t>(total_units * geometry::unit_bytes, 3232u, "3232 B of blocks, zero padding");
 
   // Every class fits in its first chunk, and an empty class allocates none —
   // there is no reserve to inflate this (decision A8).
-  check_eq<unit_t>(b.layout.chunks[2], 1u, "100 units is well under one 2 MB chunk");
-  check_eq<unit_t>(b.layout.chunks[1], 0u, "an unused class must cost nothing");
-  check_eq<unit_t>(b.layout.chunks[0], 1u, "one block still needs one chunk");
+  check_eq<unit_t>(b.layout.chunks[c128], 1u, "25 blocks is well under one 2 MB chunk");
+  check_eq<unit_t>(b.layout.chunks[c64], 0u, "an unused class must cost nothing");
+  check_eq<unit_t>(b.layout.chunks[c32], 1u, "one block still needs one chunk");
 
-  // placement, unit by unit
-  check_eq<unit_t>(b.leaf_unit[2], 0u, "v2 leaves at units 0, 4, 8");
-  check_eq<unit_t>(b.leaf_unit[3], 12u, "v3 leaf at unit 12");
-  check_eq<unit_t>(b.leaf_unit[4], 16u, "v4 leaves at 16..83, leaf k at 16+4k");
-  check_eq<unit_t>(b.internal_unit[2], 84u, "v2's internal node");
-  check_eq<unit_t>(b.internal_unit[4], 88u, "v4's internal nodes at 88 and 92, root at 96");
+  // placement, block by block
+  check_eq<unit_t>(b.leaf_unit[2], 0u, "v2 leaves are blocks 0, 1, 2");
+  check_eq<unit_t>(b.leaf_unit[3], 3 * cu, "v3 leaf is block 3");
+  check_eq<unit_t>(b.leaf_unit[4], 4 * cu, "v4 leaves are blocks 4..20, leaf k at (4+k)*cu");
+  check_eq<unit_t>(b.internal_unit[2], 21 * cu, "v2's internal node");
+  check_eq<unit_t>(b.internal_unit[4], 22 * cu, "v4's internal nodes are blocks 22 and 23");
 
   // v0 is the visible consequence of per-class numbering (B2): its 32 B leaf is
   // unit 0 OF THE 32 B CLASS, colliding in value with v2's first 128 B leaf.
   // Unit indices are only comparable within one class, and the class is always
   // known — here from v0's own size_class field.
   check_eq<unit_t>(b.leaf_unit[0], 0u, "v0's 32 B leaf opens its own class at 0");
+
+  // NOTE 2026-10-02: and with MOLT_16B_LEAF there is a class below v0's that
+  // no vertex in this graph reaches, because nothing here is partitioned. An
+  // unused class must cost nothing, which is the same contract the 64 B class
+  // is held to above.
+#ifdef MOLT_16B_LEAF
+  check_eq<unit_t>(b.layout.units[0], 0u, "the 16 B class is unused without partitioning");
+  check_eq<unit_t>(b.layout.chunks[0], 0u, "and must therefore allocate nothing");
+#endif
 
   // descriptors, from graph_creation step 3. Every 128 B unit index here is
   // unchanged from the 8 B layout: widening the descriptor moved no block,
@@ -566,12 +707,14 @@ void test_golden_vector()
     uint32_t height, size_class;
     uint64_t degree;
   };
+  // NOTE 2026-10-02: roots as block index times cu, for the same reason as the
+  // placement checks above. ORIGINAL: 0, empty_root, 84, 12, 96.
   desc_row const want_desc[] = {
-    {0, 1, 0, 3},
+    {0, 1, c32, 3},
     {descriptor::empty_root, 0, 0, 0},
-    {84, 2, 2, 70},
-    {12, 1, 2, 20},
-    {96, 3, 2, 530},
+    {21 * cu, 2, c128, 70},
+    {3 * cu, 1, c128, 20},
+    {24 * cu, 3, c128, 530},
   };
   for (size_t v = 0; v < degrees.size(); ++v) {
     auto const d    = b.descriptors[v];
@@ -602,10 +745,22 @@ void test_layout_invariants()
   // deliver that for free — a chunk base is allocator-aligned and a run of equal
   // blocks starting aligned stays aligned — so check it over a spread of shapes
   // rather than trusting the argument (decision B2).
+  // NOTE 2026-10-02: the leaf counts go in as one array by class, which is
+  // what molt_class_layout now takes. The 16 B class is given a count of its
+  // own under the option, so the sweep covers a four-class layout rather than
+  // leaving the new class empty everywhere.
+  // ORIGINAL: molt_class_layout<vertex_t, edge_t>(n128, nint, n64, 11).
   for (unit_t n128 = 0; n128 < 40; n128 += 7) {
     for (unit_t nint = 0; nint < 40; nint += 5) {
       for (unit_t n64 = 0; n64 < 40; n64 += 3) {
-        auto const l = cugraph::molt_class_layout<vertex_t, edge_t>(n128, nint, n64, 11);
+        unit_t leaves[cugraph::molt_num_size_classes]{};
+        leaves[c128] = n128;
+        leaves[c64]  = n64;
+        leaves[c32]  = 11;
+#ifdef MOLT_16B_LEAF
+        leaves[0] = 5;
+#endif
+        auto const l = cugraph::molt_class_layout<vertex_t, edge_t>(leaves, nint);
 
         check(l.internal_base % geometry::node_units == 0,
               "every internal node must be 128 B aligned");
@@ -615,9 +770,11 @@ void test_layout_invariants()
         }
 
         // no reserve, so each class is exactly the blocks it holds (A8)
-        check_eq<unit_t>(l.units[2], 4 * (n128 + nint), "128 B class: leaves then nodes");
-        check_eq<unit_t>(l.units[1], 2 * n64, "64 B class");
-        check_eq<unit_t>(l.units[0], 11u, "32 B class");
+        for (uint32_t c = 0; c < geometry::num_size_classes; ++c) {
+          auto const want = static_cast<unit_t>(geometry::class_units(c)) *
+                            (leaves[c] + ((c == c128) ? nint : unit_t{0}));
+          check_eq<unit_t>(l.units[c], want, "a class is exactly its own blocks");
+        }
       }
     }
   }
@@ -628,11 +785,21 @@ void test_layout_invariants()
   // every descriptor pointing into them had to be rewritten — the O(V) update
   // the design exists to avoid (decision A8).
   {
-    auto const a = cugraph::molt_class_layout<vertex_t, edge_t>(100, 10, 20, 30);
-    auto const b = cugraph::molt_class_layout<vertex_t, edge_t>(100, 10, 9999, 30);
+    unit_t few[cugraph::molt_num_size_classes]{};
+    few[c128] = 100;
+    few[c64]  = 20;
+    few[c32]  = 30;
 
-    check_eq<unit_t>(a.units[2], b.units[2], "the 64 B class must not move the 128 B class");
-    check_eq<unit_t>(a.units[0], b.units[0], "nor the 32 B class");
+    unit_t many[cugraph::molt_num_size_classes]{};
+    many[c128] = 100;
+    many[c64]  = 9999;
+    many[c32]  = 30;
+
+    auto const a = cugraph::molt_class_layout<vertex_t, edge_t>(few, 10);
+    auto const b = cugraph::molt_class_layout<vertex_t, edge_t>(many, 10);
+
+    check_eq<unit_t>(a.units[c128], b.units[c128], "the 64 B class must not move the 128 B class");
+    check_eq<unit_t>(a.units[c32], b.units[c32], "nor the 32 B class");
     check_eq<unit_t>(a.internal_base, b.internal_base, "nor where the internal nodes start");
   }
 
@@ -644,17 +811,27 @@ void test_layout_invariants()
   {
     auto constexpr per_chunk = static_cast<unit_t>(geometry::units_per_chunk);
 
-    for (unit_t n128 : {unit_t{0}, unit_t{1}, per_chunk / 4 - 1, per_chunk / 4, per_chunk}) {
-      auto const l = cugraph::molt_class_layout<vertex_t, edge_t>(n128, 0, 0, 0);
-      check_eq<unit_t>(l.chunks[2], (l.units[2] + per_chunk - 1) / per_chunk, "tight ceiling");
-      check(l.chunks[2] * per_chunk >= l.units[2], "the chunks must hold the units");
-      check_eq<unit_t>(l.chunks[1], 0u, "an unused class must allocate nothing");
+    // NOTE 2026-10-02: the block counts are per_chunk / class_units(c128)
+    // rather than per_chunk / 4, so "one block short of a full chunk" stays
+    // one block short when the unit halves. ORIGINAL: per_chunk / 4.
+    auto const per_chunk_blocks = per_chunk / static_cast<unit_t>(geometry::class_units(c128));
+
+    for (unit_t n128 :
+         {unit_t{0}, unit_t{1}, per_chunk_blocks - 1, per_chunk_blocks, per_chunk}) {
+      unit_t leaves[cugraph::molt_num_size_classes]{};
+      leaves[c128] = n128;
+
+      auto const l = cugraph::molt_class_layout<vertex_t, edge_t>(leaves, 0);
+      check_eq<unit_t>(
+        l.chunks[c128], (l.units[c128] + per_chunk - 1) / per_chunk, "tight ceiling");
+      check(l.chunks[c128] * per_chunk >= l.units[c128], "the chunks must hold the units");
+      check_eq<unit_t>(l.chunks[c64], 0u, "an unused class must allocate nothing");
 
       // the last block of the class must live entirely inside one chunk
       if (n128 > 0) {
-        auto const last = l.units[2] - geometry::class_units(2);
+        auto const last = l.units[c128] - geometry::class_units(c128);
         check_eq<unit_t>(cugraph::molt_chunk_of<vertex_t, edge_t>(last),
-                         cugraph::molt_chunk_of<vertex_t, edge_t>(l.units[2] - 1),
+                         cugraph::molt_chunk_of<vertex_t, edge_t>(l.units[c128] - 1),
                          "a block must not straddle a chunk boundary");
       }
     }

@@ -121,6 +121,10 @@ int main(int argc, char** argv)
       args.partition,
       args.iceberg,
       args.sector);
+  // INSERT-TIME INTENT, set after the build since create_molt_graph does not grow
+  // levels; a single host bool, so it is outside any device work. Off leaves the
+  // structure identical to the shipped one. See bench_args.h / molt_graph_t.
+  graph.set_allow_deep_levels(args.deep_levels);
   handle.sync_stream();
   auto const t1         = std::chrono::steady_clock::now();
   auto const after_build = mark();
@@ -137,11 +141,12 @@ int main(int argc, char** argv)
 
   // A log line that does not say which build flags produced it is not
   // interpretable, since inline_low_degree and sector both move the footprint.
-  char molt_note[128];
+  char molt_note[160];
   std::snprintf(molt_note, sizeof(molt_note),
-                "dynamic; inline=%d partition=%d iceberg=%d sector=%d rmm_pool=%d",
+                "dynamic; inline=%d partition=%d iceberg=%d sector=%d deep_levels=%d rmm_pool=%d",
                 int(args.inline_low_degree), int(args.partition),
-                int(args.iceberg), int(args.sector), int(args.rmm_pool));
+                int(args.iceberg), int(args.sector), int(args.deep_levels),
+                int(args.rmm_pool));
 
   // All three off, matching the established LANCE-against-Hornet insertion
   // benchmark. skip_present is the one that matters: with it on, every edge

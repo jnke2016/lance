@@ -14,15 +14,27 @@ lookup is documented here.
 
 ## Reproducing it
 
+Build the tree first. NOTE 2026-10-02: the runner used to compile its seven
+targets and no longer does. It measures what is on disk, so that a sweep
+cannot quietly become a build:
+
+```bash
+cd dynamic_datastructure_baselines/LANCE
+./build.sh libcugraph
+```
+
+Then:
+
 ```bash
 cd figure_script/lookup/lookup_after_insertion
-export LANCE_CONTAINER=<your container>
+export LANCE_CONTAINER=<your container>   # optional; overrides the default
 ./run_lookup.sh                          # scales 24 and 25, the full grid
 ./run_lookup.sh --figure 4               # the figure this directory produces
 ./run_lookup.sh --scales 24
 ./run_lookup.sh --pcts "0.1 1 10"
 ./run_lookup.sh --mixes hits --draws edge
 ./run_lookup.sh --only MOLT
+./run_lookup.sh --only "MOLT HORNET"     # two baselines, on a device each
 ./run_lookup.sh --queries 262144
 ./run_lookup.sh --history slide          # probe a churned structure
 ./run_lookup.sh --figure 4 --scales 24   # the figure, narrowed to one scale
@@ -30,7 +42,26 @@ export LANCE_CONTAINER=<your container>
 ./run_lookup.sh --graphs DIR --scales ""                # the datasets only
 ```
 
-The script builds the seven binaries, runs four GPU groups side by side,
+### Which GPU runs what
+
+With no `--only` the sweep runs four groups at once, one group per device, and
+the baselines inside a group run one after another so that no two of them ever
+share a device. Gunrock is alone in its group because its slab pool is
+allocated eagerly at 8 GiB:
+
+| device | baselines |
+|---|---|
+| 0 | `MOLT` `HORNET` |
+| 1 | `GPMA` `LPMA` |
+| 2 | `CUSTINGER` `FAIMGRAPH` |
+| 3 | `GUNROCK` |
+
+`--only` overrides the grouping and spreads instead: the first named baseline
+gets device 0, the second device 1, and so on, so `--only "MOLT HORNET"` runs
+both at the same time rather than serialising them on device 0. A name that is
+not in the table above is refused rather than silently skipped.
+
+The script runs four GPU groups side by side,
 writes one log per baseline, graph, percentage, mix and draw into `logs/`,
 then calls `collect.py` to regenerate `results/`. Nothing in `results/` is
 written by hand, and `collect.py` can be re-run on its own since it only

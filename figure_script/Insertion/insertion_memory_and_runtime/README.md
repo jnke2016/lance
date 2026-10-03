@@ -43,8 +43,8 @@ I2   --stream_order bursty  --stream_shape alternating --stream_hot 3 --batch_ga
 ```
 
 LANCE additionally runs behind `--inline_low_degree 1 --partition 1
---iceberg 1 --sector 1 --rmm_pool`, which the script holds and which is not
-optional.
+--iceberg 1 --sector 1 --deep_levels 1 --rmm_pool`, which the script holds and
+which is not optional.
 
 **Plotted from** `total_B_per_edge` for footprint and `insert_ms` with
 `insert_Medges_per_s` for time, off the `STREAM` rows, ten per cell.
@@ -64,17 +64,53 @@ there is no deletion in it.
 
 ## Reproducing it
 
+Build the tree first. The runner does not compile anything, and never will:
+it measures what is on disk, so that a sweep cannot quietly become a build.
+
+```bash
+cd dynamic_datastructure_baselines/LANCE
+./build.sh libcugraph
+```
+
+Then:
+
 ```bash
 cd figure_script/Insertion/insertion_memory_and_runtime
-./run_insertion.sh                        # full sweep, s22..s27 x 0.1%..80%
-./run_insertion.sh --figure 1             # exactly Figure 1, both arrivals
-./run_insertion.sh --figure 1 --scales 22 # the preset, narrowed
-./run_insertion.sh --scales "22 25"       # a subset of scales
-./run_insertion.sh --pcts "1 10"          # a subset of batch sizes
-./run_insertion.sh --device 0             # which GPU the sweep owns
-./run_insertion.sh --baselines "MOLT"     # one structure instead of seven
-./run_insertion.sh --cap 60               # tighter per-cell wall clock
+export LANCE_CONTAINER=<your container>   # optional; overrides the default
+./run_insertion.sh                           # full sweep, s22..s27 x 0.1%..80%
+./run_insertion.sh --figure 1                # exactly Figure 1, both arrivals
+./run_insertion.sh --figure 1 --scales 22    # the preset, narrowed
+./run_insertion.sh --scales "22 25"          # a subset of scales
+./run_insertion.sh --pcts "1 10"             # a subset of batch sizes
+./run_insertion.sh --only MOLT               # one structure instead of seven
+./run_insertion.sh --only "MOLT HORNET"      # two, on a device each
+./run_insertion.sh --cap 60                  # tighter per-cell wall clock
 ```
+
+`--only` is the flag every runner in this tree uses; `--baselines` still works
+as an alias for it.
+
+### Which GPU runs what
+
+With no `--only` the sweep runs four groups at once, one group per device, and
+the baselines inside a group run one after another so that no two of them ever
+share a device:
+
+| device | baselines |
+|---|---|
+| 0 | `MOLT` `HORNET` |
+| 1 | `GPMA` `LPMA` |
+| 2 | `CUSTINGER` `FAIMGRAPH` |
+| 3 | `GUNROCK` `GUNROCK_BIGPOOL` |
+
+`--only` overrides the grouping and spreads instead: the first named baseline
+gets device 0, the second device 1, and so on, so `--only "MOLT HORNET"` runs
+both at the same time rather than serialising them on device 0. A name that is
+not in the table above is refused rather than silently skipped.
+
+Each baseline writes its own log, `logs/sweep_<tag><BASELINE>_<stamp>.log`,
+ending in a `SWEEPDONE` line. There is no single combined log any more, since
+concurrent baselines cannot interleave into one file and stay readable.
 
 The whole batch arrives in one call unless `--stream_windows` is given, which
 cuts it into that many groups delivered one after another, each into a
@@ -335,7 +371,7 @@ in the benchmark binary and are all ON in the sweep, so a binary invoked by
 hand is not measuring the paper's configuration:
 
 ```
---inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool
+--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool
 ```
 
 That is `LANCE_FLAGS` in `run_insertion.sh`, it is not optional, and any
@@ -542,7 +578,7 @@ Every binary accepts the same flags (`LANCE/cpp/tests/benchmarks/bench_args.h`):
 The runner passes them explicitly:
 
 ```
-LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool"
+LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool"
 ```
 
 This is the configuration `base_fixture.hpp` uses for every other LANCE

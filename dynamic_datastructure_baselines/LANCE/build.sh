@@ -162,8 +162,11 @@ if buildDefault || hasArg libcugraph || hasArg all; then
         fi
     else
         if (( BUILD_ALL_GPU_ARCH == 0 )); then
-            CUGRAPH_CMAKE_CUDA_ARCHITECTURES="NATIVE"
-            echo "Building for the architecture of the GPU in the system..."
+            # NOTE 2026-10-02: pinned to sm_120 (Blackwell) so a debug rebuild
+            # compiles one architecture instead of the full fatbin. ORIGINAL:
+            #   CUGRAPH_CMAKE_CUDA_ARCHITECTURES="NATIVE"
+            CUGRAPH_CMAKE_CUDA_ARCHITECTURES="120"
+            echo "Building for sm_120 only..."
         else
             CUGRAPH_CMAKE_CUDA_ARCHITECTURES="RAPIDS"
             echo "Building for *ALL* supported GPU architectures..."

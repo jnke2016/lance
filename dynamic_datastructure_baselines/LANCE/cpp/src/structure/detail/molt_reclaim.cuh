@@ -543,10 +543,10 @@ molt_unit_t molt_reclaim_edges(raft::handle_t const& handle,
       auto const v           = static_cast<uint64_t>(i);
       auto const h           = molt_height(desc[v].locator);
       if (!molt_is_partitioned(h)) { return false; }
-      auto const levels = molt_partition_levels(h);
+      auto const row    = static_cast<uint64_t>(molt_root(desc[v].locator));
+      auto const levels = growth.levels_at(h, row);
       if (levels < 2u) { return false; }
 
-      auto const row    = static_cast<uint64_t>(molt_root(desc[v].locator));
       auto const degree = molt_degree_of(desc[v]);
       // Lane 1, not the row: see molt_partition_range. The row's slot 0 is a
       // copy and the two must not be allowed to drift.
@@ -600,9 +600,10 @@ molt_unit_t molt_reclaim_edges(raft::handle_t const& handle,
                      thrust::make_counting_iterator(size_t{0}),
                      thrust::make_counting_iterator(n_sel),
                      [desc, growth, s, lv, b0, n0, ub, dg] __device__(size_t i) {
-                       auto const v      = static_cast<uint64_t>(s[i]);
-                       auto const levels = molt_partition_levels(molt_height(desc[v].locator));
-                       auto const row    = static_cast<uint64_t>(molt_root(desc[v].locator));
+                       auto const v   = static_cast<uint64_t>(s[i]);
+                       auto const row = static_cast<uint64_t>(molt_root(desc[v].locator));
+                       auto const levels =
+                         growth.levels_at(molt_height(desc[v].locator), row);
                        auto const l0     = molt_level_t{
                          growth.level_at(row, 0).base,
                          static_cast<uint32_t>(molt_partition_range<vertex_t, edge_t>(

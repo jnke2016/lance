@@ -54,12 +54,16 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOGS="${HERE}/logs"
 # Two levels up from figure_script/<experiment> is the repository root.
 BUILD="$(cd "${HERE}/../.." && pwd)/dynamic_datastructure_baselines/LANCE/cpp/build"
-CONTAINER="${LANCE_CONTAINER:-}"
-if [ -z "${CONTAINER}" ]; then
-  echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
-  echo "  export LANCE_CONTAINER=my-container" >&2
-  exit 2
-fi
+# NOTE 2026-10-02: the container falls back to a default instead of refusing
+# to start, so that the common case needs no exports. LANCE_CONTAINER still
+# overrides it, as LANCE_CONDA_ENV overrides the env. ORIGINAL:
+#   CONTAINER="${LANCE_CONTAINER:-}"
+#   if [ -z "${CONTAINER}" ]; then
+#     echo "set LANCE_CONTAINER to the name of your container, e.g." >&2
+#     echo "  export LANCE_CONTAINER=my-container" >&2
+#     exit 2
+#   fi
+CONTAINER="${LANCE_CONTAINER:-lucid_burnell}"
 CONDA_ENV="${LANCE_CONDA_ENV:-ppopp-dynamic-graph}"
 
 SCALES="24 25"
@@ -78,6 +82,8 @@ STREAM_HOT=0
 # rather than assumed. See graph_source.h.
 STREAM_ORDER=uniform
 ONLY=""
+# NOTE 2026-10-02: CAP is now a 1 hr TOTAL wall-clock budget PER BASELINE
+# (ORIGINAL was a per-cell timeout). See run_group for the deadline logic.
 CAP=3600
 # Real-world graphs, off unless --graphs points at a directory. The base is
 # the whole file and the insertion batch is generated from its degree
@@ -138,13 +144,17 @@ if [ -z "${TARGETS// /}" ]; then
   exit 2
 fi
 
-docker exec -e CUDA_VISIBLE_DEVICES=0 "${CONTAINER}" bash -lc "
-  source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
-  cd ${BUILD}
-  cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON > /dev/null
-  ninja -j32 MOLT_DELETION_BENCH HORNET_DELETION_BENCH CUSTINGER_DELETION_BENCH \
-             FAIMGRAPH_DELETION_BENCH GUNROCK_BIGPOOL_DELETION_BENCH \
-             GPMA_DELETION_BENCH LPMA_DELETION_BENCH" || exit 1
+# NOTE 2026-10-02: the build step removed, as in every other runner. A runner
+# measures what is on disk; it does not decide when to compile. Build the tree
+# yourself with ./build.sh libcugraph, once, and run the sweeps against it.
+# ORIGINAL:
+#   docker exec -e CUDA_VISIBLE_DEVICES=0 "${CONTAINER}" bash -lc "
+#     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
+#     cd ${BUILD}
+#     cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON > /dev/null
+#     ninja -j32 MOLT_DELETION_BENCH HORNET_DELETION_BENCH CUSTINGER_DELETION_BENCH \
+#                FAIMGRAPH_DELETION_BENCH GUNROCK_BIGPOOL_DELETION_BENCH \
+#                GPMA_DELETION_BENCH LPMA_DELETION_BENCH" || exit 1
 
 # Gunrock's slab pool is a compile-time template argument, so its size cannot
 # be a flag. It runs on GUNROCK_BIGPOOL_DELETION_BENCH, built with
@@ -183,6 +193,11 @@ run_group() {
     # starts on a device whose clocks have already dropped back.
     warm_up "${dev}"
 
+    # NOTE 2026-10-02: one 1 hr wall-clock budget per baseline (CAP). Each cell
+    # runs under `timeout <remaining>`; once the hour is gone the baseline's
+    # remaining cells are skipped rather than started.
+    local __deadline=$(( $(date +%s) + CAP ))
+
     for t in ${TARGETS}; do
       # One token, two shapes: R-MAT takes a scale and an edge factor, a file
       # takes a path. The tag names the log; a reader keys on the graph=
@@ -205,6 +220,11 @@ run_group() {
         for fr in ${FROMS}; do
           for mx in ${MIXES}; do
             for lg in ${LAGS}; do
+              local __rem=$(( __deadline - $(date +%s) ))
+              if [ ${__rem} -le 0 ]; then
+                echo "${b} ${tag} p${p} ${fr}/${mx}/lag${lg} SKIPPED (1h total budget spent)"
+                continue
+              fi
               local log="${LOGS}/${b}_${tag}_p${p}_${fr}_${mx}_lag${lg}_${STREAM_ORDER}_${STAMP}.log"
               {
                 echo "# $(date -Is) baseline=${b} graph=${tag} pct=${p} from=${fr}" \
@@ -219,7 +239,7 @@ run_group() {
                   source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
                   cd ${BUILD}
                   export LD_PRELOAD=${BUILD}/libcugraph.so
-                  timeout ${CAP} ./MOLT_DELETION_BENCH ${common} ${LANCE_FLAGS}" \
+                  timeout ${__rem} ./MOLT_DELETION_BENCH ${common} ${LANCE_FLAGS}" \
                   >> "${log}" 2>&1
               else
                 bin="${b}_DELETION_BENCH"
@@ -227,7 +247,7 @@ run_group() {
                 docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
                   source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
                   cd ${BUILD}
-                  timeout ${CAP} ./${bin} ${common}" >> "${log}" 2>&1
+                  timeout ${__rem} ./${bin} ${common}" >> "${log}" 2>&1
               fi
               echo "# exit=$? lines=$(grep -c '^DELETION' "${log}")" >> "${log}"
               echo "${b} ${tag} p${p} ${fr}/${mx}/lag${lg} done," \
@@ -240,8 +260,26 @@ run_group() {
   done
 }
 
+# NOTE 2026-10-02: --only spreads instead of serialising. The four groups
+# above are unchanged and still the default. A sweep narrowed to a subset used
+# to inherit the pairing, so `--only "MOLT HORNET"` ran them one after the
+# other on device 0 while three devices sat idle. A named subset now gets a
+# device each, which keeps the only property that mattered: no two baselines
+# on a device at once. ORIGINAL: the four lines below ran unconditionally.
+if [ -n "${ONLY}" ]; then
+  _d=0
+  for _b in ${ONLY}; do
+    if [ -z "${GPU[${_b}]+x}" ]; then
+      echo "unknown baseline in --only: ${_b}" >&2
+      exit 2
+    fi
+    run_group "${_d}" "${_b}" &
+    _d=$((_d + 1))
+  done
+else
 run_group 0 ${GROUP0} &
 run_group 1 ${GROUP1} &
 run_group 2 ${GROUP2} &
 run_group 3 ${GROUP3} &
+fi
 wait

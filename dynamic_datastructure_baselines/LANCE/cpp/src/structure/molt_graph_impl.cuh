@@ -92,6 +92,7 @@ molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu, std::enable_if_t<!mu
     pool_(std::move(pool)),
     growth_rows_(0, handle.get_stream()),
     ov_words_(0, handle.get_stream()),
+    deep_levels_(0, handle.get_stream()),
     inline_low_degree_(meta.inline_low_degree),
     has_partitioned_(meta.has_partitioned),
     has_iceberg_(meta.has_iceberg),

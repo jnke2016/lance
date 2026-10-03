@@ -67,6 +67,16 @@ using vertex_t = int32_t;
 using edge_t   = int32_t;
 using geometry = cugraph::molt_geometry_t<vertex_t, edge_t>;
 
+// NOTE 2026-10-02: the classes named by size rather than by index, because
+// MOLT_16B_LEAF inserts a 16 B class below them and shifts every index up by
+// one. Every graph in this file that checks a class is built by
+// make_empty_graph, which does not partition, so the smallest class on offer
+// is still the 32 B one and every expectation below is unchanged in meaning.
+// See molt_min_leaf_class. With the option off these are 0, 1 and 2.
+static constexpr uint32_t c128 = geometry::multi_leaf_class;
+static constexpr uint32_t c64  = c128 - 1;
+static constexpr uint32_t c32  = c128 - 2;
+
 template <typename T>
 std::vector<T> to_host(raft::handle_t const& handle, rmm::device_uvector<T> const& d)
 {
@@ -205,7 +215,8 @@ uint32_t levels_of(raft::handle_t const& handle,
 {
   auto const loc = to_host(handle, graph.descriptors());
   auto const h   = cugraph::molt_height(loc[static_cast<size_t>(v)].locator);
-  return cugraph::molt_is_partitioned(h) ? cugraph::molt_partition_levels(h) : 0u;
+  if (!cugraph::molt_is_partitioned(h)) { return 0u; }
+  return cugraph::molt_partition_levels(h);
 }
 
 edge_t insert_host(raft::handle_t const& handle,
@@ -392,7 +403,7 @@ void check_against_oracle(raft::handle_t const& handle,
   if (!graph.inline_low_degree() && !oracle.empty() && oracle.count(0) &&
       oracle.at(0).size() <= 7) {
     check(cugraph::molt_height(loc[0].locator) == 1, label + ": degree<=7 is height 1");
-    check(cugraph::molt_size_class(loc[0].locator) == 0, label + ": degree<=7 is class 0");
+    check(cugraph::molt_size_class(loc[0].locator) == c32, label + ": degree<=7 is the 32 B class");
   }
 }
 
@@ -442,7 +453,7 @@ int main()
     check(oracle[0].size() == 9, "vertex 0 now has 9 neighbours");
     auto const loc = to_host(handle, graph.descriptors());
     check(cugraph::molt_height(loc[0].locator) == 1, "9 keys still height 1");
-    check(cugraph::molt_size_class(loc[0].locator) == 1, "9 keys promote to class 1");
+    check(cugraph::molt_size_class(loc[0].locator) == c64, "9 keys promote to the 64 B class");
     check_against_oracle(handle, graph, oracle, "after class-1 promotion");
   }
 
@@ -460,7 +471,7 @@ int main()
     auto const loc = to_host(handle, graph.descriptors());
     check(oracle[0].size() == 17, "vertex 0 now has 17 neighbours");
     check(cugraph::molt_height(loc[0].locator) == 1, "17 keys still height 1");
-    check(cugraph::molt_size_class(loc[0].locator) == 2, "17 keys promote to class 2");
+    check(cugraph::molt_size_class(loc[0].locator) == c128, "17 keys promote to the 128 B class");
     check_against_oracle(handle, graph, oracle, "after class-2 promotion");
   }
 
@@ -739,7 +750,7 @@ int main()
       auto const loc = to_host(handle, g.descriptors());
       check(cugraph::molt_degree_of(loc[0]) == 3, "degree 3 after promotion");
       check(cugraph::molt_height(loc[0].locator) == 1, "promoted vertex is height 1");
-      check(cugraph::molt_size_class(loc[0].locator) == 0, "promoted vertex is class 0");
+      check(cugraph::molt_size_class(loc[0].locator) == c32, "promoted vertex is the 32 B class");
     }
     check_against_oracle(handle, g, inl, "after inline to 32 B");
 
@@ -757,7 +768,7 @@ int main()
     auto const loc = to_host(handle, g.descriptors());
     check(cugraph::molt_degree_of(loc[1]) == 5, "batch lands at degree 5");
     check(cugraph::molt_height(loc[1].locator) == 1, "batch of 5 is a leaf");
-    check(cugraph::molt_size_class(loc[1].locator) == 0, "batch of 5 is class 0");
+    check(cugraph::molt_size_class(loc[1].locator) == c32, "batch of 5 is the 32 B class");
     check_against_oracle(handle, g, batch, "after inlined empty-to-leaf batch");
   }
 
@@ -817,7 +828,7 @@ int main()
     auto const n = insert_host(handle, g, mix, srcs, dsts);
     check(n == static_cast<edge_t>(srcs.size()), "three-class batch applies every edge");
     auto const loc = to_host(handle, g.descriptors());
-    uint32_t const expect[6] = {0, 0, 1, 1, 2, 2};
+    uint32_t const expect[6] = {c32, c32, c64, c64, c128, c128};
     for (vertex_t v = 0; v < 6; ++v) {
       check(cugraph::molt_degree_of(loc[v]) == static_cast<uint64_t>(want[v]),
             "three-class batch degree");

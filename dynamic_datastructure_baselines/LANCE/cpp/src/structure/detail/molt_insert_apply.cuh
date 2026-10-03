@@ -170,11 +170,18 @@ __device__ uint32_t molt_lower_bound_run(vertex_t const* keys, uint32_t n, verte
 /// The smallest class @p n keys fit, or multi_leaf_class when none does. The
 /// same rule build uses, so a vertex reached by insert ends up in the block a
 /// vertex of the same degree reached by build would (item 34).
+///
+/// NOTE 2026-10-02: takes @p partition and starts at molt_min_leaf_class,
+/// which is the same change molt_shape_of took and for the same reason. ITEM
+/// 34 IS WHY IT HAS TO: build offers the 16 B class only to a partitioned
+/// run, so an insert that offered it to everyone would put a degree-4 vertex
+/// in a different block from a degree-4 vertex the build placed, in the same
+/// graph. ORIGINAL: no partition parameter, and `for (uint32_t c = 0; ...`.
 template <typename vertex_t, typename edge_t>
-__host__ __device__ inline uint8_t molt_class_for(uint32_t n)
+__host__ __device__ inline uint8_t molt_class_for(uint32_t n, bool partition)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
-  for (uint32_t c = 0; c < geometry::num_size_classes; ++c) {
+  for (uint32_t c = molt_min_leaf_class(partition); c < geometry::num_size_classes; ++c) {
     if (n <= static_cast<uint32_t>(geometry::class_slots(c))) { return static_cast<uint8_t>(c); }
   }
   return static_cast<uint8_t>(geometry::multi_leaf_class);
@@ -186,7 +193,10 @@ __device__ void molt_plan_one(molt_pool_view_t<vertex_t, edge_t> const& pool,
                               vertex_t const* keys,
                               int n_new,
                               molt_apply_rec_t<vertex_t, edge_t>& rec,
-                              bool inline_low_degree = false)
+                              bool inline_low_degree = false,
+                              // NOTE 2026-10-02: added, and only molt_class_for
+                              // reads it. See molt_min_leaf_class.
+                              bool partition = false)
 {
   using geometry = molt_geometry_t<vertex_t, edge_t>;
   rec            = molt_apply_rec_t<vertex_t, edge_t>{};
@@ -225,7 +235,7 @@ __device__ void molt_plan_one(molt_pool_view_t<vertex_t, edge_t> const& pool,
       rec.n_over    = 0;
       rec.n_leaves  = 1;
       rec.n_roots   = 0;
-      rec.new_class = molt_class_for<vertex_t, edge_t>(total);
+      rec.new_class = molt_class_for<vertex_t, edge_t>(total, partition);
       return;
     }
     rec.n_fit     = static_cast<uint32_t>(geometry::max_slots) - degree;
@@ -257,7 +267,7 @@ __device__ void molt_plan_one(molt_pool_view_t<vertex_t, edge_t> const& pool,
     rec.body_n      = 1;
     // Height 1 exactly when nothing overflowed, and only then is the class the
     // plan's to pick: a body leaf under a wrap node is a tree child.
-    if (rec.n_over == 0) { rec.new_class = molt_class_for<vertex_t, edge_t>(rec.n_fit); }
+    if (rec.n_over == 0) { rec.new_class = molt_class_for<vertex_t, edge_t>(rec.n_fit, partition); }
     return;
   }
 
@@ -282,7 +292,8 @@ __device__ void molt_plan_one(molt_pool_view_t<vertex_t, edge_t> const& pool,
       rec.n_leaves = 1;
       rec.n_roots  = 0;
       rec.tail_class = static_cast<uint8_t>(c);
-      rec.new_class  = molt_class_for<vertex_t, edge_t>(degree + static_cast<uint32_t>(n_new));
+      rec.new_class  = molt_class_for<vertex_t, edge_t>(degree + static_cast<uint32_t>(n_new),
+                                                       partition);
       return;
     }
     if (c < geometry::multi_leaf_class) {
@@ -461,14 +472,18 @@ __global__ static void molt_plan_kernel(molt_pool_view_t<vertex_t, edge_t> pool,
                                         vertex_t const* minors,
                                         molt_apply_rec_t<vertex_t, edge_t>* recs,
                                         uint32_t n_src,
-                                        bool inline_low_degree)
+                                        bool inline_low_degree,
+                                        // NOTE 2026-10-02: added; carries the
+                                        // graph's has_partitioned() down to
+                                        // molt_class_for.
+                                        bool partition)
 {
   auto const s = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x;
   if (s >= n_src) { return; }
   auto const first = run_off[s];
   auto const n     = static_cast<int>(run_off[s + 1] - first);
   molt_plan_one<vertex_t, edge_t>(
-    pool, descriptors[sources[s]], minors + first, n, recs[s], inline_low_degree);
+    pool, descriptors[sources[s]], minors + first, n, recs[s], inline_low_degree, partition);
 
 }
 

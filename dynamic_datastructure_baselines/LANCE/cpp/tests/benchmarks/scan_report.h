@@ -111,8 +111,14 @@ inline void emit(Scan const& r)
   // comparable; the walk is the measurement in that mode and this keeps
   // total_ms and the throughput meaning the same thing they always did.
   auto const sink_ms = (r.scan_ms >= 0.0) ? r.scan_ms : r.walk_ms;
-  auto const total_ms =
-    (r.index_ms < 0.0 || sink_ms < 0.0) ? -1.0 : r.index_ms + sink_ms;
+  // NOTE 2026-10-02: total_ms and the throughput EXCLUDE index_ms, so they are
+  // the walk alone. index_ms is a per-vertex prepass (offsets prefix scan, buffer
+  // sizing, bin partition) that every baseline charges separately and that the
+  // scan comparison is not about; it is still printed in its own column for the
+  // record. ORIGINAL (index folded into the walk):
+  //   auto const total_ms =
+  //     (r.index_ms < 0.0 || sink_ms < 0.0) ? -1.0 : r.index_ms + sink_ms;
+  auto const total_ms = (sink_ms < 0.0) ? -1.0 : sink_ms;
   auto const ok =
     (r.scanned_edges >= 0 && r.scanned_edges == r.expect_edges) ? 1 : 0;
 

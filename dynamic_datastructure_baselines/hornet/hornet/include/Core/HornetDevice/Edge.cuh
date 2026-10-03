@@ -94,6 +94,7 @@ class Edge<
     vid_t
     dst_id(void) const;
 
+
     HOST_DEVICE
     VertexT
     src(void) const;

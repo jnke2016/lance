@@ -91,11 +91,24 @@ ablation rather than anything either paper asks for.
 
 ## Reproducing it
 
+Build the tree first. NOTE 2026-10-02: the runner used to compile its six
+targets and no longer does. It measures what is on disk, so that a sweep
+cannot quietly become a build:
+
+```bash
+cd dynamic_datastructure_baselines/LANCE
+./build.sh libcugraph
+```
+
+Then:
+
 ```bash
 cd figure_script/PageRank
+export LANCE_CONTAINER=<your container>   # optional; overrides the default
 ./run_pagerank.sh                      # scales 24 and 25, the full ladder
 ./run_pagerank.sh --figure 6           # the figure this directory produces
 ./run_pagerank.sh --scales 24
+./run_pagerank.sh --figure 6 --only MOLT --scales 24   # one baseline, one scale
 ./run_pagerank.sh --arrivals "I1 I2"   # the two named arrival models
 ./run_pagerank.sh --pcts "0.1 1 10"
 ./run_pagerank.sh --windows 5
@@ -105,10 +118,28 @@ cd figure_script/PageRank
 ./run_pagerank.sh --graphs DIR --scales ""             # the datasets only
 ```
 
+### Which GPU runs what
+
+One baseline per device, so no grouping is needed and `--only` changes nothing
+about the pinning. A baseline always lands on the same device whether it runs
+alone or alongside the other five:
+
+| device | baseline |
+|---|---|
+| 0 | `GPMA` |
+| 1 | `CUSTINGER` |
+| 2 | `GUNROCK` |
+| 3 | `FAIMGRAPH` |
+| 4 | `MOLT` |
+| 5 | `HORNET` |
+
+LPMA is absent for the reason given under Figure 6 below: its PageRank is a
+host-CSR nvgraph copy and is not the same measurement.
+
 The script is `../scan/scan_after_insertion/run_scan.sh` with PageRank in
 place of the scan, and `collect.py` is that study's with `PAGERANK` in place of
 `SCAN`. Same ladder, same windows, same one process per percentage, same GPU
-pinning, one baseline per device. Nothing in `results/` is written by hand.
+pinning. Nothing in `results/` is written by hand.
 
 ---
 

@@ -515,7 +515,8 @@ __device__ inline bool molt_partition_find(molt_device_view_t<vertex_t, edge_t> 
                                            int32_t* slot_out)
 {
   auto const loc    = desc.locator;
-  auto const levels = molt_partition_levels(molt_height(loc));
+  auto const levels =
+    view.growth.levels_at(molt_height(loc), static_cast<uint64_t>(molt_root(loc)));
   auto const nb0 =
     molt_partition_range<vertex_t, edge_t>(loc, molt_degree_of(desc));
 
@@ -566,7 +567,8 @@ __device__ inline bool molt_partition_erase(molt_device_view_t<vertex_t, edge_t>
                                             vertex_t key)
 {
   auto const loc    = desc.locator;
-  auto const levels = molt_partition_levels(molt_height(loc));
+  auto const levels =
+    view.growth.levels_at(molt_height(loc), static_cast<uint64_t>(molt_root(loc)));
   auto const degree = molt_degree_of(desc);
   auto const nb0 =
     molt_partition_range<vertex_t, edge_t>(loc, degree);

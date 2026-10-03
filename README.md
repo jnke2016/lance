@@ -118,7 +118,7 @@ builds the separate `GUNROCK_BIGPOOL_INSERTION_BENCH`.
 cd cpp/build
 export LD_PRELOAD=$PWD/libcugraph.so
 ./MOLT_INSERTION_BENCH --rmat_scale 22 --rmat_edge_factor 16 --pct 10 \
-  --inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool
+  --inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool
 ```
 
 The environment carries an unrelated `libcugraph.so` with the same soname.
@@ -187,13 +187,18 @@ benchmark's defaults, because the defaults are not the configuration the paper
 measures. Both experiments use:
 
 ```
---inline_low_degree 1 --partition 1 --iceberg 1 --sector 1
+--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1
 ```
 
 and the insertion sweep adds `--rmm_pool`. The footprint sweep does not,
 because there a pool would take its slab from the driver up front and the
 device column would report the slab rather than the structure. Each
-experiment's README explains what the four flags do and why they are on.
+experiment's README explains what the four structural flags do and why they are
+on. `--deep_levels 1` lets a partitioned hub carry more than eleven levels by
+holding the level count in a side store once it passes what the descriptor's
+height field encodes inline; it is off in the benchmark by default and costs
+nothing until a vertex actually gets that deep, but it is required at the scales
+where a hub does, so the sweeps turn it on.
 
 ### Regenerating tables and figures without re-running
 

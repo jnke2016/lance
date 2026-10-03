@@ -52,6 +52,20 @@ namespace {
 
 using vertex_t = int32_t;
 
+// LARGEST EDGE COUNT A SINGLE BATCH-GENERATION PASS MAY DRAW, a bound on the
+// transient scratch rather than a property of any one graph. A pass is
+// canonicalized (a global sort) and differenced against the base whole, so its
+// peak scratch is O(edges in the pass); the ~22 GiB block the memory tracker
+// caught was one full ~1e9-edge pass. Both batch generators keep a pass under
+// this: the degree-weighted draw (file graphs) oversamples at most this many
+// candidates per round, and the R-MAT draw (generated graphs) cuts its
+// edge_factor so one pass is about this size. The decision is purely the number
+// of edges, NOT the scale, so a large real-world graph loaded from a file is
+// bounded the same way a high-scale R-MAT is. 2^28 keeps the largest single
+// block near 6 GiB, which fits beside the base, the structure and the
+// accumulator on the devices this runs on.
+constexpr size_t kMaxPassEdges = size_t{1} << 28;
+
 /**
  * @brief Drop self loops, sort by (src, dst), drop duplicates.
  *
@@ -381,8 +395,8 @@ struct degree_draw_t {
  * what is left.
  *
  * THE LOOP ENDS ON LACK OF PROGRESS, NOT ON A ROUND COUNT. A round is capped
- * at 2^28 candidates so its temporaries stay bounded, which means a large
- * batch legitimately needs many rounds: 2.8 G edges, an 80% batch of
+ * at kMaxPassEdges candidates so its temporaries stay bounded, which means a
+ * large batch legitimately needs many rounds: 2.8 G edges, an 80% batch of
  * it-2004, cannot be reached in fewer than eleven even with nothing rejected.
  * A fixed budget would therefore fail on batch size while reporting it as
  * rejection. Stopping when a round accepts nothing separates the two, because
@@ -409,7 +423,7 @@ bool generate_degree_weighted(raft::handle_t const& handle,
 
   for (unsigned round = 0; bs.size() < want; ++round) {
     auto const room  = want - bs.size();
-    auto const trial = std::min<size_t>(room * 2 + 1024, size_t{1} << 28);
+    auto const trial = std::min<size_t>(room * 2 + 1024, kMaxPassEdges);
     auto const before = bs.size();
 
     rmm::device_uvector<float> ua(trial, stream);
@@ -527,10 +541,25 @@ EdgeList insert_batch(Source* src, double fraction)
       //   canonicalize(handle, bs, bd);
       //   difference(handle, *src->srcs, *src->dsts, bs, bd);
       auto const policy = handle.get_thrust_policy();
-      unsigned seed     = 1;
+
+      // SHARD THE PASS WHEN IT WOULD BE TOO BIG, decided on the number of edges
+      // a full pass would draw -- the base's edge count -- against kMaxPassEdges,
+      // never on the scale. When it exceeds the bound we cut each pass's
+      // edge_factor so one pass is about kMaxPassEdges edges, which caps the
+      // canonicalize/difference scratch to one shard. The same a, b, c and the
+      // same seed sequence are used, so the draw is still R-MAT with the base's
+      // skew; it is a DIFFERENT set of edges than one big pass would give.
+      auto const full_pass_edges = src->srcs->size();
+      bool const do_shard        = full_pass_edges > kMaxPassEdges;
+      size_t const n_shard =
+        do_shard ? (full_pass_edges + kMaxPassEdges - 1) / kMaxPassEdges : size_t{1};
+      size_t const ef_pass =
+        do_shard ? std::max<size_t>(size_t{1}, src->edge_factor / n_shard) : src->edge_factor;
+
+      unsigned seed = 1;
       while (bs.size() < pool) {
         cugraph::test::Rmat_Usecase pass(
-          src->scale, src->edge_factor, 0.57, 0.19, 0.19, seed, true, false);
+          src->scale, ef_pass, 0.57, 0.19, 0.19, seed, true, false);
         auto [s, d, ignored] = pass.construct_edgelist<vertex_t>(handle);
         rmm::device_uvector<vertex_t> ps = std::move(s);
         rmm::device_uvector<vertex_t> pd = std::move(d);
@@ -542,6 +571,16 @@ EdgeList insert_batch(Source* src, double fraction)
         bd.resize(before + pd.size(), handle.get_stream());
         thrust::copy(policy, ps.begin(), ps.end(), bs.begin() + before);
         thrust::copy(policy, pd.begin(), pd.end(), bd.begin() + before);
+        // FREE THE PASS BUFFERS BEFORE THE ACCUMULATOR SORT when sharding, so
+        // the big transient is the accumulator's canonicalize alone rather than
+        // that plus a live pass. No effect on the non-sharded path's result;
+        // the pass buffers there die at scope end as before.
+        if (do_shard) {
+          ps.resize(0, handle.get_stream());
+          ps.shrink_to_fit(handle.get_stream());
+          pd.resize(0, handle.get_stream());
+          pd.shrink_to_fit(handle.get_stream());
+        }
         // Sorts and uniques, so a pair two passes both produced is kept once
         // and the accumulator stays a valid subtrahend for the next pass.
         canonicalize(handle, bs, bd);

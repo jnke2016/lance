@@ -53,11 +53,14 @@
 
 #include <thrust/distance.h>
 #include <thrust/equal.h>
+#include <thrust/fill.h>
 #include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/zip_iterator.h>
 #include <thrust/partition.h>
 #include <thrust/transform.h>
 #include <thrust/transform_scan.h>
+#include <thrust/tuple.h>
 
 #include <algorithm>
 #include <limits>
@@ -2030,9 +2033,9 @@ __device__ bool molt_lookup(molt_device_view_t<vertex_t, edge_t> const& view,
 
   // Requirement 136; see molt_lookup_thread for why the test sits here.
   if (molt_is_partitioned(height)) {
-    auto const levels = has_levels ? molt_partition_levels(height) : uint32_t{1};
+    auto const root   = molt_root(locator);
+    auto const levels = has_levels ? view.growth.levels_at(height, root) : uint32_t{1};
     auto const nb     = molt_partition_range<vertex_t, edge_t>(locator, molt_degree_of(desc));
-    auto const root  = molt_root(locator);
     auto const base0 = (levels > 1u)
                          ? static_cast<molt_unit_t>(view.growth.level_at(root, 0).base)
                          : root;
@@ -2160,9 +2163,9 @@ __device__ bool molt_lookup_thread(molt_device_view_t<vertex_t, edge_t> const& v
   // already returned, so those paths pay nothing for this branch, and the only
   // callers that reach it are exactly the ones that would otherwise descend.
   if (molt_is_partitioned(height)) {
-    auto const levels = has_levels ? molt_partition_levels(height) : uint32_t{1};
+    auto const root   = molt_root(locator);
+    auto const levels = has_levels ? view.growth.levels_at(height, root) : uint32_t{1};
     auto const nb     = molt_partition_range<vertex_t, edge_t>(locator, molt_degree_of(desc));
-    auto const root  = molt_root(locator);
     auto const base0 = (levels > 1u)
                          ? static_cast<molt_unit_t>(view.growth.level_at(root, 0).base)
                          : root;
@@ -2551,11 +2554,11 @@ __device__ edge_t molt_range(molt_device_view_t<vertex_t, edge_t> const& view,
   // `growth`, which is the case an unmutated graph is entirely made of.
   if (molt_is_partitioned(height)) {
     auto const degree = molt_degree_of(view.descriptors[v]);
-    auto const levels = molt_partition_levels(height);
+    auto const root   = molt_root(locator);
+    auto const levels = view.growth.levels_at(height, root);
     auto const nb =
       molt_partition_range<vertex_t, edge_t>(locator, degree);
 
-    auto const root  = molt_root(locator);
     auto const base0 = (levels > 1u)
                          ? static_cast<molt_unit_t>(view.growth.level_at(root, 0).base)
                          : root;
@@ -2857,8 +2860,8 @@ __global__ static void molt_lookup_level_kernel(molt_device_view_t<vertex_t, edg
             if (keys[s] == key) { hit = true; }
           }
         } else if (molt_is_partitioned(height)) {
-          auto const levels = has_levels ? molt_partition_levels(height) : uint32_t{1};
           auto const root   = static_cast<uint64_t>(molt_root(locator));
+          auto const levels = has_levels ? view.growth.levels_at(height, root) : uint32_t{1};
           auto const nb0    = molt_partition_range<vertex_t, edge_t>(locator, degree);
 
           // This lane's level product, reached the way placement reached it.
@@ -3156,6 +3159,356 @@ void molt_extract_launch(raft::handle_t const& handle,
         counts_view,
         store);
   }
+}
+
+// ---------------------------------------------------------------------------
+// THE LEVEL-BALANCED SCAN (--scan_work 2). WALK ONLY.
+//
+// A THIRD GRANULARITY, between the per-vertex bins (scan_work 0) and the
+// per-bucket work list (scan_work 1). The per-vertex warp bin hands a whole
+// multi-level hub to ONE warp, so that warp runs at the hub's full trip count
+// while the grid waits; the per-bucket list fixes that but pays an index whose
+// size is the bucket count. This path splits a hub by its LEVELS instead: a
+// vertex with L levels becomes L independent work items, each a contiguous run
+// whose (base, nb) the growth row already holds — no pointer chase, and the
+// index is O(levels) rather than O(buckets).
+//
+// GRANULARITY IS PICKED FROM THE LEVEL'S nb, exactly the design the measurement
+// pointed at. The smallest level is already a full 128 B bucket (warp-sized), so
+// there is no thread tier here — a thread streaming one bucket's 32 slots would
+// only lose the coalesced warp load. The tiers are therefore WARP per level
+// (the common case, coalesced) and BLOCK per level (the one giant level of a
+// super-hub, split across the block's warps so even it cannot straggle).
+//
+// WALK ONLY, on purpose. The user's figure plots the traversal, not the
+// materialisation, so this path never writes keys: each work item counts the
+// live keys of its run and atomicAdds them into counts[v]. That makes the start
+// offset a non-problem (no reserve-then-write across levels) and keeps the
+// comparison honest against scan_work 0's store-off walk and Hornet's WalkSink.
+// Vertices that are not multi-level partitioned (inline, height 0/1, a
+// single-level partitioned vertex, a tree) are not split at all: they go to the
+// same per-vertex thread and warp bins scan_work 0 uses, store off.
+// ---------------------------------------------------------------------------
+
+/// A level, big enough that even a warp straggles, is handed to a whole block.
+/// Buckets, not keys: a warp clears 32 buckets a round, so this is eight rounds.
+static uint32_t constexpr molt_level_block_buckets = 256;
+
+/// Multi-level partitioned? Those are the only vertices worth splitting by level
+/// — every other shape is one run or tiny, and goes to the per-vertex bins.
+template <typename vertex_t, typename edge_t>
+struct molt_is_level_t {
+  raft::device_span<molt_descriptor_t const> descriptors{};
+  molt_growth_view_t growth{};
+
+  __device__ bool operator()(vertex_t v) const
+  {
+    auto const loc = descriptors[v].locator;
+    auto const h   = molt_height(loc);
+    if (!molt_is_partitioned(h)) { return false; }
+    return growth.levels_at(h, molt_root(loc)) > 1u;
+  }
+};
+
+/// Level count of the j-th level vertex, 0 at the padding entry so an exclusive
+/// scan of num_level + 1 of these names where each vertex's entries begin.
+template <typename vertex_t, typename edge_t>
+struct molt_level_entries_count_t {
+  raft::device_span<molt_descriptor_t const> descriptors{};
+  molt_growth_view_t growth{};
+  raft::device_span<vertex_t const> level_vertices{};
+
+  __device__ edge_t operator()(size_t j) const
+  {
+    if (j >= level_vertices.size()) { return edge_t{0}; }
+    auto const loc = descriptors[level_vertices[j]].locator;
+    return static_cast<edge_t>(growth.levels_at(molt_height(loc), molt_root(loc)));
+  }
+};
+
+/// A level entry is a warp entry unless its run is big enough to earn a block.
+struct molt_level_is_warp_t {
+  uint32_t block_buckets{molt_level_block_buckets};
+
+  template <typename tuple_t>
+  __device__ bool operator()(tuple_t const& t) const
+  {
+    return thrust::get<2>(t) <= block_buckets;
+  }
+};
+
+/// One thread per level vertex, writing that vertex's (owner, base, nb) run for
+/// every level it owns. The decomposition is molt_range's, lifted out of the
+/// walk so the levels become independent work items instead of a serial loop in
+/// one warp. levels > 1 here by construction, so level 0's base is the row's.
+template <typename vertex_t, typename edge_t>
+__global__ static void molt_fill_level_entries_kernel(
+  molt_device_view_t<vertex_t, edge_t> view,
+  raft::device_span<vertex_t const> level_vertices,
+  raft::device_span<edge_t const> entry_off,
+  raft::device_span<vertex_t> owner,
+  raft::device_span<molt_unit_t> base,
+  raft::device_span<uint32_t> nb)
+{
+  size_t j = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x;
+  if (j >= level_vertices.size()) { return; }
+
+  auto const v       = level_vertices[j];
+  auto const locator = view.descriptors[v].locator;
+  auto const root    = molt_root(locator);
+  auto const degree  = molt_degree_of(view.descriptors[v]);
+  auto const levels  = view.growth.levels_at(molt_height(locator), root);
+  auto const off     = static_cast<size_t>(entry_off[j]);
+
+  owner[off] = v;
+  base[off]  = static_cast<molt_unit_t>(view.growth.level_at(root, 0).base);
+  nb[off]    = static_cast<uint32_t>(molt_partition_range<vertex_t, edge_t>(locator, degree));
+
+  for (uint32_t i = 1; i < levels; ++i) {
+    auto const lvl   = view.growth.level_at(root, i);
+    owner[off + i]   = v;
+    base[off + i]    = static_cast<molt_unit_t>(lvl.base);
+    nb[off + i]      = static_cast<uint32_t>(lvl.buckets);
+  }
+}
+
+/// One WARP per level entry, store off: count the run and fold it into counts[v].
+template <typename vertex_t, typename edge_t>
+__global__ static void molt_level_warp_kernel(molt_device_view_t<vertex_t, edge_t> view,
+                                              raft::device_span<vertex_t const> owner,
+                                              raft::device_span<molt_unit_t const> base,
+                                              raft::device_span<uint32_t const> nb,
+                                              raft::device_span<edge_t> counts)
+{
+  auto const tid  = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x;
+  auto const lane = static_cast<uint32_t>(tid % raft::warp_size());
+  size_t idx      = tid / raft::warp_size();
+
+  while (idx < owner.size()) {
+    auto const written = molt_emit_run_warp<vertex_t, edge_t>(
+      view.pool, base[idx], nb[idx], raft::device_span<vertex_t>{}, edge_t{0}, lane, false);
+    if (lane == 0) { atomicAdd(&counts[owner[idx]], written); }
+    idx += gridDim.x * (blockDim.x / raft::warp_size());
+  }
+}
+
+/// One BLOCK per level entry, store off: the block's warps split the run so the
+/// one giant level of a super-hub is shared rather than straggling on one warp.
+template <typename vertex_t, typename edge_t>
+__global__ static void molt_level_block_kernel(molt_device_view_t<vertex_t, edge_t> view,
+                                               raft::device_span<vertex_t const> owner,
+                                               raft::device_span<molt_unit_t const> base,
+                                               raft::device_span<uint32_t const> nb,
+                                               raft::device_span<edge_t> counts)
+{
+  using geometry      = molt_geometry_t<vertex_t, edge_t>;
+  auto const stride   = static_cast<molt_unit_t>(geometry::class_units(geometry::multi_leaf_class));
+  auto const lane     = static_cast<uint32_t>(threadIdx.x % raft::warp_size());
+  auto const warp_id  = static_cast<uint32_t>(threadIdx.x / raft::warp_size());
+  auto const warps    = static_cast<uint32_t>(blockDim.x / raft::warp_size());
+
+  for (size_t e = blockIdx.x; e < owner.size(); e += gridDim.x) {
+    auto const v     = owner[e];
+    auto const b     = base[e];
+    auto const n     = nb[e];
+    auto const chunk = (n + warps - 1u) / warps;
+    auto const start = warp_id * chunk;
+    if (start >= n) { continue; }
+
+    auto const cnt     = cuda::std::min(chunk, n - start);
+    auto const written = molt_emit_run_warp<vertex_t, edge_t>(
+      view.pool,
+      b + stride * static_cast<molt_unit_t>(start),
+      cnt,
+      raft::device_span<vertex_t>{},
+      edge_t{0},
+      lane,
+      false);
+    if (lane == 0) { atomicAdd(&counts[v], written); }
+  }
+}
+
+/// Everything molt_extract_launch_levels needs, built once per window.
+template <typename vertex_t, typename edge_t>
+struct molt_level_plan_t {
+  rmm::device_uvector<edge_t> counts;      // per-vertex degree, the walk's output
+  rmm::device_uvector<vertex_t> small;     // inline / height 0/1 small class
+  rmm::device_uvector<vertex_t> other;     // the rest, one warp per vertex
+  rmm::device_uvector<vertex_t> lv_owner;  // level entries, warp bin then block bin
+  rmm::device_uvector<molt_unit_t> lv_base;
+  rmm::device_uvector<uint32_t> lv_nb;
+  size_t num_small{0};
+  size_t num_other{0};
+  size_t num_warp_levels{0};
+  size_t num_block_levels{0};
+
+  explicit molt_level_plan_t(rmm::cuda_stream_view stream)
+    : counts(0, stream),
+      small(0, stream),
+      other(0, stream),
+      lv_owner(0, stream),
+      lv_base(0, stream),
+      lv_nb(0, stream)
+  {
+  }
+};
+
+template <typename vertex_t, typename edge_t>
+molt_level_plan_t<vertex_t, edge_t> molt_extract_prepare_levels(
+  raft::handle_t const& handle, molt_device_view_t<vertex_t, edge_t> view)
+{
+  auto const policy       = handle.get_thrust_policy();
+  auto const stream       = handle.get_stream();
+  auto const num_vertices = view.descriptors.size();
+
+  molt_level_plan_t<vertex_t, edge_t> plan(stream);
+  plan.counts.resize(num_vertices, stream);
+  if (num_vertices == 0) { return plan; }
+
+  // Bin 1: the per-vertex split scan_work 0 uses, small (thread) vs the rest.
+  plan.small.resize(num_vertices, stream);
+  rmm::device_uvector<vertex_t> rest(num_vertices, stream);
+  auto const e1 = thrust::partition_copy(
+    policy,
+    thrust::make_counting_iterator(vertex_t{0}),
+    thrust::make_counting_iterator(static_cast<vertex_t>(num_vertices)),
+    plan.small.begin(),
+    rest.begin(),
+    molt_range_is_small_t<vertex_t, edge_t>{
+      view.descriptors, molt_range_thread_class, view.inline_low_degree});
+  plan.num_small       = static_cast<size_t>(thrust::distance(plan.small.begin(), e1.first));
+  auto const num_rest  = static_cast<size_t>(thrust::distance(rest.begin(), e1.second));
+
+  // Bin 2: of the rest, the multi-level partitioned vertices are split by level;
+  // everything else stays one warp per vertex.
+  rmm::device_uvector<vertex_t> level_vertices(num_rest, stream);
+  plan.other.resize(num_rest, stream);
+  auto const e2 = thrust::partition_copy(
+    policy,
+    rest.begin(),
+    rest.begin() + num_rest,
+    level_vertices.begin(),
+    plan.other.begin(),
+    molt_is_level_t<vertex_t, edge_t>{view.descriptors, view.growth});
+  auto const num_level = static_cast<size_t>(thrust::distance(level_vertices.begin(), e2.first));
+  plan.num_other       = static_cast<size_t>(thrust::distance(plan.other.begin(), e2.second));
+
+  if (num_level == 0) { return plan; }
+
+  // One entry per level: count, scan, fill. The scan's last slot is the total.
+  rmm::device_uvector<edge_t> entry_off(num_level + 1, stream);
+  thrust::transform_exclusive_scan(
+    policy,
+    thrust::make_counting_iterator(size_t{0}),
+    thrust::make_counting_iterator(num_level + 1),
+    entry_off.begin(),
+    molt_level_entries_count_t<vertex_t, edge_t>{
+      view.descriptors, view.growth,
+      raft::device_span<vertex_t const>(level_vertices.data(), num_level)},
+    edge_t{0},
+    thrust::plus<edge_t>{});
+
+  edge_t total{0};
+  raft::update_host(&total, entry_off.data() + num_level, 1, stream);
+  handle.sync_stream();
+  auto const num_entries = static_cast<size_t>(total);
+  if (num_entries == 0) { return plan; }
+
+  plan.lv_owner.resize(num_entries, stream);
+  plan.lv_base.resize(num_entries, stream);
+  plan.lv_nb.resize(num_entries, stream);
+
+  {
+    auto const grid = raft::grid_1d_thread_t(
+      num_level, molt_probe_block_size, handle.get_device_properties().maxGridSize[0]);
+    molt_fill_level_entries_kernel<vertex_t, edge_t>
+      <<<grid.num_blocks, grid.block_size, 0, stream>>>(
+        view,
+        raft::device_span<vertex_t const>(level_vertices.data(), num_level),
+        raft::device_span<edge_t const>(entry_off.data(), num_level),
+        raft::device_span<vertex_t>(plan.lv_owner.data(), num_entries),
+        raft::device_span<molt_unit_t>(plan.lv_base.data(), num_entries),
+        raft::device_span<uint32_t>(plan.lv_nb.data(), num_entries));
+    RAFT_CHECK_CUDA(stream);
+  }
+
+  // Warp entries first, block entries after, so one array feeds both launches.
+  auto const zip = thrust::make_zip_iterator(
+    plan.lv_owner.begin(), plan.lv_base.begin(), plan.lv_nb.begin());
+  auto const split =
+    thrust::partition(policy, zip, zip + num_entries, molt_level_is_warp_t{molt_level_block_buckets});
+  plan.num_warp_levels  = static_cast<size_t>(thrust::distance(zip, split));
+  plan.num_block_levels = num_entries - plan.num_warp_levels;
+
+  return plan;
+}
+
+/// The four bins, store off. counts is zeroed first because the level bins
+/// atomicAdd into it while the per-vertex bins assign; the vertex sets are
+/// disjoint, so the zero is the only coordination needed.
+template <typename vertex_t, typename edge_t>
+void molt_extract_launch_levels(raft::handle_t const& handle,
+                                molt_device_view_t<vertex_t, edge_t> view,
+                                molt_level_plan_t<vertex_t, edge_t>& plan)
+{
+  auto const stream = handle.get_stream();
+  thrust::fill(handle.get_thrust_policy(), plan.counts.begin(), plan.counts.end(), edge_t{0});
+
+  auto const counts_view = raft::device_span<edge_t>(plan.counts.data(), plan.counts.size());
+  auto const no_off      = raft::device_span<edge_t const>{};
+  auto const no_keys     = raft::device_span<vertex_t>{};
+  auto const max_grid    = handle.get_device_properties().maxGridSize[0];
+
+  if (plan.num_small > 0) {
+    auto const grid = raft::grid_1d_thread_t(plan.num_small, molt_probe_block_size, max_grid);
+    molt_range_thread_bin_kernel<vertex_t, edge_t>
+      <<<grid.num_blocks, grid.block_size, 0, stream>>>(
+        view,
+        raft::device_span<vertex_t const>(plan.small.data(), plan.num_small),
+        no_off,
+        no_keys,
+        counts_view,
+        false);
+  }
+
+  if (plan.num_other > 0) {
+    raft::grid_1d_warp_t grid(plan.num_other, molt_probe_block_size, max_grid);
+    molt_range_warp_bin_kernel<vertex_t, edge_t>
+      <<<grid.num_blocks, grid.block_size, 0, stream>>>(
+        view,
+        raft::device_span<vertex_t const>(plan.other.data(), plan.num_other),
+        no_off,
+        no_keys,
+        counts_view,
+        false);
+  }
+
+  if (plan.num_warp_levels > 0) {
+    raft::grid_1d_warp_t grid(plan.num_warp_levels, molt_probe_block_size, max_grid);
+    molt_level_warp_kernel<vertex_t, edge_t>
+      <<<grid.num_blocks, grid.block_size, 0, stream>>>(
+        view,
+        raft::device_span<vertex_t const>(plan.lv_owner.data(), plan.num_warp_levels),
+        raft::device_span<molt_unit_t const>(plan.lv_base.data(), plan.num_warp_levels),
+        raft::device_span<uint32_t const>(plan.lv_nb.data(), plan.num_warp_levels),
+        counts_view);
+  }
+
+  if (plan.num_block_levels > 0) {
+    auto const n_blocks = static_cast<unsigned>(
+      cuda::std::min<size_t>(plan.num_block_levels, static_cast<size_t>(max_grid)));
+    molt_level_block_kernel<vertex_t, edge_t>
+      <<<n_blocks, molt_probe_block_size, 0, stream>>>(
+        view,
+        raft::device_span<vertex_t const>(plan.lv_owner.data() + plan.num_warp_levels,
+                                          plan.num_block_levels),
+        raft::device_span<molt_unit_t const>(plan.lv_base.data() + plan.num_warp_levels,
+                                             plan.num_block_levels),
+        raft::device_span<uint32_t const>(plan.lv_nb.data() + plan.num_warp_levels,
+                                          plan.num_block_levels),
+        counts_view);
+  }
+  RAFT_CHECK_CUDA(stream);
 }
 
 template <typename vertex_t, typename edge_t>

@@ -54,10 +54,12 @@ namespace detail {
 template <typename vertex_t>
 struct molt_partition_level_t {
   molt_descriptor_t const* descriptors{};
+  molt_growth_view_t growth{};
 
   __device__ uint32_t operator()(vertex_t v) const
   {
-    return molt_partition_levels(molt_height(descriptors[v].locator));
+    auto const loc = descriptors[v].locator;
+    return growth.levels_at(molt_height(loc), static_cast<uint64_t>(molt_root(loc)));
   }
 };
 
@@ -113,12 +115,12 @@ __global__ static void molt_partition_try_kernel(molt_pool_view_t<vertex_t, edge
     auto const v      = static_cast<uint64_t>(majors[i]);
     auto const desc   = descriptors[v];
     auto const loc    = desc.locator;
-    auto const levels = molt_partition_levels(molt_height(loc));
+    auto const root   = static_cast<uint64_t>(molt_root(loc));
+    auto const levels = growth.levels_at(molt_height(loc), root);
     auto const degree = molt_degree_of(desc);
     auto const key    = minors[i];
 
     auto const h0   = molt_key_product<vertex_t>(key);
-    auto const root = static_cast<uint64_t>(molt_root(loc));
     // `root` is the growth row above one level, and level 0's block is slot 0
     // of that row. At one level there is no row and it is the block itself.
     auto const base0 = (levels > 1u)
@@ -219,6 +221,7 @@ __global__ static void molt_partition_publish_kernel(
   molt_descriptor_t* descriptors,
   molt_level_t* growth_rows,
   uint32_t stride,
+  uint8_t* deep,
   raft::device_span<vertex_t const> sources,
   raft::device_span<uint32_t const> new_row,
   raft::device_span<molt_unit_t const> level_base,
@@ -227,10 +230,14 @@ __global__ static void molt_partition_publish_kernel(
   auto const step = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (auto s = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x; s < sources.size();
        s += step) {
-    auto const v      = static_cast<uint64_t>(sources[s]);
-    auto& desc        = descriptors[v];
-    auto const loc    = desc.locator;
-    auto const levels = molt_partition_levels(molt_height(loc));
+    auto const v   = static_cast<uint64_t>(sources[s]);
+    auto& desc     = descriptors[v];
+    auto const loc = desc.locator;
+    // The reader must see the SAME store, so a vertex already in the elsewhere
+    // range reads its current count out of deep rather than from the sentinel.
+    auto const levels =
+      molt_growth_view_t{growth_rows, stride, deep}.levels_at(
+        molt_height(loc), static_cast<uint64_t>(molt_root(loc)));
 
     // THE HEAD ROW, which this spill creates when the vertex had one level and
     // otherwise already names through `root`. It is what goes back into the
@@ -266,6 +273,23 @@ __global__ static void molt_partition_publish_kernel(
     growth_rows[row * stride + slot] = molt_level_t{static_cast<uint32_t>(level_base[s]),
                                                     static_cast<uint32_t>(level_buckets[s])};
 
+    // THE COUNT, AND WHERE IT IS WRITTEN. A count the height field can carry goes
+    // straight into it; one past molt_max_inline_levels goes to the side store and
+    // the field carries the sentinel instead. The store is written BEFORE the
+    // descriptor, for the same reason the row is: the sentinel is what sends a
+    // reader to the byte, so a reader that sees the sentinel must already be able
+    // to read the count. `deep` is non-null exactly when the graph allows deep
+    // levels, and `head` keys it — the head row, which the locator below publishes
+    // as `root` for any multi-level vertex.
+    auto const new_levels = levels + 1u;
+    uint32_t code;
+    if (deep != nullptr && new_levels > molt_max_inline_levels) {
+      deep[head] = static_cast<uint8_t>(new_levels);
+      code       = molt_levels_elsewhere;
+    } else {
+      code = new_levels;
+    }
+
     __threadfence();
       // nb0 CARRIED THROUGH. A repack that drops it resets level 0's bucket
       // count to zero and every partitioned address is then recomputed from a
@@ -273,7 +297,7 @@ __global__ static void molt_partition_publish_kernel(
     // `root` STOPS BEING A UNIT HERE for a vertex crossing from one level to
     // two: it becomes the row, and level 0's block lives on in slot 0 of it.
     desc.locator = molt_pack_locator(static_cast<molt_unit_t>(head),
-                                     molt_partitioned_height_for(levels + 1),
+                                     molt_partitioned_height_for(code),
                                      molt_size_class(loc),
                                      molt_nb0_of(loc));
   }
@@ -302,9 +326,9 @@ __global__ static void molt_partition_spill_kernel(molt_pool_view_t<vertex_t, ed
   for (auto i = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x; i < majors.size();
        i += step) {
     auto const v      = static_cast<uint64_t>(majors[i]);
-    auto const levels = molt_partition_levels(molt_height(descriptors[v].locator));
-    auto const lvl =
-      growth.level_at(static_cast<uint64_t>(molt_root(descriptors[v].locator)), levels - 1u);
+    auto const row    = static_cast<uint64_t>(molt_root(descriptors[v].locator));
+    auto const levels = growth.levels_at(molt_height(descriptors[v].locator), row);
+    auto const lvl    = growth.level_at(row, levels - 1u);
     auto const key = minors[i];
 
     // The level's own product, reached the same way a reader reaches it.
@@ -521,6 +545,7 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
   //    level, so reaching the twelfth takes 2048x the vertex's degree.
   rmm::device_uvector<molt_unit_t> level_buckets(n_src, stream);
   rmm::device_uvector<uint32_t> level_blocks(n_src, stream);
+  uint32_t deepest = 0;
   {
     auto const* desc  = graph.descriptors().data();
     auto const growth = graph.growth_view();
@@ -532,16 +557,14 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
                       thrust::make_counting_iterator(n_src),
                       level_buckets.begin(),
                       [desc, growth, src, dem, iceberg] __device__(size_t s) -> molt_unit_t {
-                        auto const v      = static_cast<uint64_t>(src[s]);
-                        auto const levels = molt_partition_levels(molt_height(desc[v].locator));
+                        auto const v   = static_cast<uint64_t>(src[s]);
+                        auto const row = static_cast<uint64_t>(molt_root(desc[v].locator));
+                        auto const levels =
+                          growth.levels_at(molt_height(desc[v].locator), row);
                         // Level 1 doubles against nothing; see molt_level_buckets.
-                        auto const prev =
-                          (levels == 1u)
-                            ? molt_unit_t{0}
-                            : growth
-                                .level_at(static_cast<uint64_t>(molt_root(desc[v].locator)),
-                                          levels - 1u)
-                                .buckets;
+                        auto const prev = (levels == 1u)
+                                            ? molt_unit_t{0}
+                                            : growth.level_at(row, levels - 1u).buckets;
                         return molt_level_buckets<vertex_t, edge_t>(
                           static_cast<uint64_t>(dem[s]), prev, iceberg);
                       });
@@ -552,15 +575,26 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
                       level_blocks.begin(),
                       [] __device__(molt_unit_t nb) { return static_cast<uint32_t>(nb); });
 
-    auto const deepest = thrust::transform_reduce(policy,
-                                                  sources.begin(),
-                                                  sources.end(),
-                                                  molt_partition_level_t<vertex_t>{desc},
-                                                  uint32_t{0},
-                                                  thrust::maximum<uint32_t>{});
-    CUGRAPH_EXPECTS(deepest + 1 <= molt_max_levels,
-                    "MOLT insert: a partitioned vertex would need more levels than "
-                    "molt_max_levels, which the descriptor's height field cannot encode.");
+    deepest = thrust::transform_reduce(policy,
+                                       sources.begin(),
+                                       sources.end(),
+                                       molt_partition_level_t<vertex_t>{desc, growth},
+                                       uint32_t{0},
+                                       thrust::maximum<uint32_t>{});
+    // Two caps, one picked at runtime. Without deep levels the height field is the
+    // only record of the count, so the bound is the eleven codes it carries. With
+    // deep levels the count moves to the side store and the bound becomes
+    // molt_max_levels, which molt_level_buckets makes a real ceiling rather than a
+    // hope: it doubles capacity per level, so the sixteenth takes 2^15x the degree.
+    if (graph.allow_deep_levels()) {
+      CUGRAPH_EXPECTS(deepest + 1 <= molt_max_levels,
+                      "MOLT insert: a partitioned vertex would need more than "
+                      "molt_max_levels levels, the ceiling the overflow word can express.");
+    } else {
+      CUGRAPH_EXPECTS(deepest + 1 <= molt_level_codes,
+                      "MOLT insert: a partitioned vertex would need more levels than the "
+                      "height field can encode; set allow_deep_levels to raise the cap.");
+    }
   }
   ptrace.mark(handle, "p-geometry");
 
@@ -645,6 +679,7 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
   rmm::device_uvector<uint32_t> new_row(n_src, stream);
   {
     auto const* desc      = graph.descriptors().data();
+    auto const growth     = graph.growth_view();
     auto const n_existing = static_cast<uint32_t>(graph.growth_rows().size() / molt_row_slots);
 
     rmm::device_uvector<uint32_t> need(n_src, stream);
@@ -652,12 +687,13 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
                       sources.begin(),
                       sources.end(),
                       need.begin(),
-                      [desc] __device__(vertex_t v) -> uint32_t {
+                      [desc, growth] __device__(vertex_t v) -> uint32_t {
                         // A row exists exactly when the vertex has more than one
                         // level, which is the equivalence that let the index
                         // array go. One level means this spill creates the row.
-                        auto const levels =
-                          molt_partition_levels(molt_height(desc[v].locator));
+                        auto const levels = growth.levels_at(
+                          molt_height(desc[v].locator),
+                          static_cast<uint64_t>(molt_root(desc[v].locator)));
                         if (levels == 1u) { return 1u; }
                         return (levels % molt_row_levels == 0u) ? 1u : 0u;
                       });
@@ -683,6 +719,22 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
   }
   ptrace.mark(handle, "p-rows");
 
+  // 9b. Grow the level-count side store to cover every row that now exists, before
+  //     publish can write a sentinel into one. Keyed by growth row, it must be at
+  //     least as large as the row array; resize keeps the counts already stored and
+  //     the fill zeroes only the new tail. A graph that does not allow deep levels
+  //     never enters here, so the store stays empty and publish is handed nullptr.
+  //     See molt_growth_view_t::deep.
+  if (graph.allow_deep_levels()) {
+    auto const n_rows = graph.growth_rows().size() / molt_row_slots;
+    auto const have   = graph.deep_levels().size();
+    if (have < n_rows) {
+      graph.deep_levels().resize(n_rows, stream);
+      thrust::fill(
+        policy, graph.deep_levels().begin() + have, graph.deep_levels().end(), uint8_t{0});
+    }
+  }
+
   // 10. Publish the level and the level count, then place. Publishing first is what
   //     lets the spill kernel find its own level the same way a reader will.
   {
@@ -693,6 +745,7 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
         graph.descriptors().data(),
         graph.growth_rows().data(),
         molt_row_slots,
+        graph.deep_levels().size() == 0 ? nullptr : graph.deep_levels().data(),
         raft::device_span<vertex_t const>(sources.data(), sources.size()),
         raft::device_span<uint32_t const>(new_row.data(), new_row.size()),
         raft::device_span<molt_unit_t const>(level_base.data(), level_base.size()),

@@ -47,6 +47,17 @@ cmake_dependent_option(CUGRAPH_USE_CUVS_STATIC
   "Build and statically link the cuVS library" ON
   "CUGRAPH_COMPILE_CUVS" OFF)
 
+# MOLT: a fourth leaf size class of 16 B below the 32/64/128 B ladder, so a
+# vertex just past the inline cap takes a 16 B block instead of a 32 B one.
+#
+# COMPILE TIME AND NOT RUNTIME, deliberately. The ladder feeds array bounds,
+# shift math and static_asserts inside molt_geometry_t, so a runtime bool would
+# mean de-constexpr-ing the geometry and paying for it in every kernel. With the
+# option OFF the preprocessed source is the one that shipped, so OFF is
+# bit-identical by construction rather than by inspection.
+option(CUGRAPH_MOLT_16B_LEAF "MOLT: add a 16 B leaf size class below the 32 B one" ON)
+message(VERBOSE "CUGRAPH: CUGRAPH_MOLT_16B_LEAF=${CUGRAPH_MOLT_16B_LEAF}")
+
 message(VERBOSE "CUGRAPH: CUGRAPH_COMPILE_CUVS=${CUGRAPH_COMPILE_CUVS}")
 message(VERBOSE "CUGRAPH: CUGRAPH_USE_CUVS_STATIC=${CUGRAPH_USE_CUVS_STATIC}")
 
@@ -219,6 +230,14 @@ target_compile_options(cugraph
 # Per-thread default stream option see https://docs.nvidia.com/cuda/cuda-runtime-api/stream-sync-behavior.html
 # The per-thread default stream does not synchronize with other streams
 target_compile_definitions(cugraph PUBLIC CUDA_API_PER_THREAD_DEFAULT_STREAM)
+
+# PUBLIC because molt_graph.hpp is a public header and every test and benchmark
+# includes it directly. A definition the library saw but its callers did not
+# would give them a different molt_num_size_classes and a different descriptor
+# layout from the one the .so was compiled with.
+if(CUGRAPH_MOLT_16B_LEAF)
+    target_compile_definitions(cugraph PUBLIC MOLT_16B_LEAF)
+endif()
 
 file(WRITE "${CUGRAPH_BINARY_DIR}/fatbin.ld"
 [=[

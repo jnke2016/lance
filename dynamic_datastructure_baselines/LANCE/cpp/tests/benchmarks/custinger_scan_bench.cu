@@ -105,8 +105,22 @@ __global__ void walk_kernel(cuStinger* cs,
       ++cnt;
     }
   }
-  atomicAdd(n_out, cnt);
-  atomicAdd(sum_out, sum);
+  // NOTE: MODIFIED FROM THE ORIGINAL. Every one of the 32 threads per block used
+  // to atomicAdd into the SAME two global words, so walk_ms timed the serialised
+  // contention on n_out/sum_out rather than the traversal -- 2.49 ms against a
+  // 0.056 ms store at s15. Reduce within the warp first (blockDim is 32, one warp
+  // per block at every launch site below) and add once per block, which is how
+  // Hornet's WalkSink counts. ORIGINAL:
+  //   atomicAdd(n_out, cnt);
+  //   atomicAdd(sum_out, sum);
+  for (int off = 16; off > 0; off >>= 1) {
+    cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    sum += __shfl_down_sync(0xffffffffu, sum, off);
+  }
+  if ((threadIdx.x & 31u) == 0u) {
+    atomicAdd(n_out, cnt);
+    atomicAdd(sum_out, sum);
+  }
 }
 
 }  // namespace

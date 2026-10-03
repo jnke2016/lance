@@ -405,7 +405,19 @@ void overwriteDeletedEdgesKernel(
 
     for (auto i = id; i < sources_count; i += stride) {
         auto vertex = hornet.vertex(sources[i]);
-        vertex.edge(dst_offsets[i]) = vertex.edge(src_offsets[i]);
+        /* NOTE: MODIFIED FROM THE ORIGINAL. The assignment through Edge
+         * faults: compute-sanitizer reports an invalid local read inside this
+         * kernel (addresses 0xd300000c / 0xd3000010) while a plain load of the
+         * same neighbor slots succeeds. Edge's copy is lowered to a load of a
+         * temporary that is not a live local allocation. This graph stores
+         * only the neighbor id, and neighbor_ptr() is that array, so the copy
+         * is the same one the assignment performs.
+         *
+         * ORIGINAL:
+         *   vertex.edge(dst_offsets[i]) = vertex.edge(src_offsets[i]);
+         */
+        auto* adj = vertex.neighbor_ptr();
+        adj[dst_offsets[i]] = adj[src_offsets[i]];
     }
 }
 
@@ -420,6 +432,7 @@ void print_arr(thrust::device_vector<T>& d, std::string name) {
   std::cout<<"\n"<<name<<" : ";
   thrust::copy(d.begin(), d.end(), std::ostream_iterator<T>(std::cout, " "));
 }
+
 
 template <typename HornetDeviceT, typename vid_t, typename degree_t>
 void overwriteDeletedEdges(

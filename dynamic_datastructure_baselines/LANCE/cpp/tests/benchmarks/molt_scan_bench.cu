@@ -211,6 +211,37 @@ int main(int argc, char** argv)
         std::move(plan.offsets), std::move(plan.keys), std::move(plan.counts));
     }
 
+    // THE LEVEL-BALANCED WALK (--scan_work 2). A hub is split by its levels, each
+    // a contiguous run handed to a warp, or to a block when the run is big enough
+    // to straggle a warp. WALK ONLY: it counts rather than materialises, so there
+    // is no scan_ms and no key buffer, and `walk_ms` carries the traversal the
+    // figure plots. Index is the O(levels) entry build, directly comparable to
+    // scan_work 0's O(vertices) prepass and Hornet's balancer.
+    if (args.scan_work == 2) {
+      auto const view = graph.view().device_view();
+
+      auto const i0 = std::chrono::steady_clock::now();
+      auto plan     = cugraph::detail::molt_extract_prepare_levels<vertex_t, edge_t>(handle, view);
+      handle.sync_stream();
+      auto const i1 = std::chrono::steady_clock::now();
+      index_ms      = std::chrono::duration<double, std::milli>(i1 - i0).count();
+
+      // One untimed pass first, for the same L2 reason scan_work 0 has one.
+      cugraph::detail::molt_extract_launch_levels<vertex_t, edge_t>(handle, view, plan);
+      handle.sync_stream();
+
+      auto const w0 = std::chrono::steady_clock::now();
+      cugraph::detail::molt_extract_launch_levels<vertex_t, edge_t>(handle, view, plan);
+      handle.sync_stream();
+      auto const w1 = std::chrono::steady_clock::now();
+      walk_ms       = std::chrono::duration<double, std::milli>(w1 - w0).count();
+
+      scan_ms = -1.0;  // no materialising pass; this path is the walk alone
+      return std::make_tuple(rmm::device_uvector<edge_t>(0, handle.get_stream()),
+                             rmm::device_uvector<vertex_t>(0, handle.get_stream()),
+                             std::move(plan.counts));
+    }
+
     // The work-list form has no walk variant: molt_extract_adjacency_work is
     // the ablation kept on the record, not a column in the paper.
     walk_ms       = -1.0;

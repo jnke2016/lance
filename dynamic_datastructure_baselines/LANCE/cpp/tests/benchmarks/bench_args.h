@@ -79,6 +79,12 @@ struct Args {
   bool iceberg{false};
   bool sector{true};
 
+  // LANCE only: let a partitioned vertex carry more than molt_level_codes levels by
+  // publishing a sentinel height and storing the true count in a uint8 side store.
+  // Off by default so the structure is byte-for-byte the shipped one; on, the level
+  // cap rises to molt_max_levels. See molt_graph_t::allow_deep_levels.
+  bool deep_levels{false};
+
   // Put an RMM pool under LANCE. Off by default: without a pool,
   // cudaMemGetInfo measures the structure, which is what the memory columns
   // report. With a pool it would measure the pool instead, so a benchmark
@@ -128,7 +134,11 @@ struct Args {
   // after every spill. Both produce the same output. Binned by default,
   // because the list cost 46 ms against a 4 ms scan at scale 24 and bought
   // nothing measurable on R-MAT; --scan_work 1 keeps the ablation available.
-  bool scan_work{false};
+  // --scan_work 2 is the level-balanced WALK: a hub split by its levels, warp
+  // per level and block for the one giant level; see molt_extract_prepare_levels.
+  // NOTE: MODIFIED FROM THE ORIGINAL (was `bool scan_work{false};`), int so the
+  // three variants 0/1/2 are distinguishable rather than collapsing to a flag.
+  int scan_work{0};
 
   // Scan benchmarks only: the share of a batch that is updates, in percent,
   // which turns the whole-graph scan into the mixed update/scan workload of
@@ -367,6 +377,8 @@ inline Args parse(int argc, char** argv)
       a.iceberg = std::atoi(val()) != 0;
     } else if (eq("--sector")) {
       a.sector = std::atoi(val()) != 0;
+    } else if (eq("--deep_levels")) {
+      a.deep_levels = std::atoi(val()) != 0;
     } else if (eq("--rmm_pool")) {
       a.rmm_pool = true;
     } else if (eq("--stream_windows")) {
@@ -402,7 +414,9 @@ inline Args parse(int argc, char** argv)
     } else if (eq("--windows") && i + 1 < argc) {
       a.windows = std::atoi(argv[++i]);
     } else if (eq("--scan_work") && i + 1 < argc) {
-      a.scan_work = std::atoi(argv[++i]) != 0;
+      // NOTE: MODIFIED FROM THE ORIGINAL (was `std::atoi(argv[++i]) != 0;`) so
+      // --scan_work 2 selects the level-balanced walk rather than collapsing to 1.
+      a.scan_work = std::atoi(argv[++i]);
     } else if (eq("--scan_ratio")) {
       a.scan_ratio = std::atof(val());
     } else if (eq("--scan_seed")) {

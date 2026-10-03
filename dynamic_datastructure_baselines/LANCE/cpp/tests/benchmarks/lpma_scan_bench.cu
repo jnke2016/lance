@@ -211,12 +211,17 @@ int main(int argc, char** argv)
     // SCAN. get_nbrlist_kernel, a warp per source, exactly as query_rpma
     // launches it. One untimed pass first so the timer sees a warm structure.
     auto const blocks = CALC_BLOCKS_NUM(threads, total);
+    // MODIFIED: a per-thread walk sink, sized to the thread count, so the
+    // store-off (walk-only) pass has an observable side effect and is not
+    // deleted as dead code. Sized total + threads to cover the rounded-up grid.
+    DEV_VEC_SIZE d_walk_sink(static_cast<size_t>(total) + static_cast<size_t>(threads));
     auto const fill   = [&](bool store) {
       get_nbrlist_kernel<<<blocks, threads>>>(
         RAW_PTR(rpma.levels_key_ptr_array), RAW_PTR(rpma.levels_value_ptr_array),
         RAW_PTR(d_srcs), RAW_PTR(nbr_list), RAW_PTR(d_off), RAW_PTR(d_len),
         RAW_PTR(rpma.csr_idx), RAW_PTR(rpma.csr_lane),
-        n_src, total, rpma.tree_height, RAW_PTR(d_constraint), RAW_PTR(nbr_vlist), store);
+        n_src, total, rpma.tree_height, RAW_PTR(d_constraint), RAW_PTR(nbr_vlist), store,
+        store ? nullptr : RAW_PTR(d_walk_sink));  // MODIFIED: sink only on walk-only
       cudaDeviceSynchronize();
     };
     fill(false);
