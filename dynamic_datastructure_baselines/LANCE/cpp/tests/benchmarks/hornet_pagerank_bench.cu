@@ -214,8 +214,8 @@ int main(int argc, char** argv)
 
   char note[200];
   std::snprintf(note, sizeof(note),
-                "dynamic; push; damp=%.2f threshold=%.1e max_iter=%d; stops on "
-                "the L1 change; dangling rank dropped; balancer rebuilt per window",
+                "dynamic; push; damp=%.2f threshold=%.1e max_iter=%d; runs exactly "
+                "max_iter, no early stop; dangling rank dropped; balancer rebuilt per window",
                 double(hd().damp), double(hd().threshold), hd().iteration_max);
 
   // StaticPageRank::run(), statement for statement. `lb` is passed in because
@@ -224,7 +224,12 @@ int main(int argc, char** argv)
     forAllnumV(hornet, InitOperator{hd});
     int it       = 0;
     pr_t h_out   = hd().threshold + 1;
-    while (it < hd().iteration_max && h_out > hd().threshold) {
+    /* NOTE: the threshold test is not the exit. Every baseline runs exactly
+     * iteration_max. The host copy of the residual stays, so a pass still
+     * pays for it. ORIGINAL:
+     *   while (it < hd().iteration_max && h_out > hd().threshold) {
+     */
+    while (it < hd().iteration_max) {
       forAllnumV(hornet, ResetCurr{hd});
       forAllVertices(hornet, ComputeContribuitionPerVertex{hd});
       forAllEdges(hornet, AddContribuitionsPush{hd}, lb);

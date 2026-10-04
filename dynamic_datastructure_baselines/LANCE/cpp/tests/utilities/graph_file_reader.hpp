@@ -101,7 +101,8 @@ inline std::vector<char> slurp(std::string const& path)
   return buf;
 }
 
-inline bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+// A comma separates columns too: it-2004_edges_symmetric.csv is "src,dst".
+inline bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == ','; }
 
 // Signed integer at *p, advancing p past it. Returns false at end of line.
 inline bool next_int(char const*& p, char const* end, int64_t& out)

@@ -107,7 +107,10 @@ inline std::vector<double> reference_push(std::vector<uint64_t> const& edges,
 
   int64_t updated = 1;
   int it          = 0;
-  while (updated != 0 && it < p.max_iter) {
+  /* NOTE: updated == 0 is not the exit. ORIGINAL:
+   *   while (updated != 0 && it < p.max_iter) {
+   */
+  while (it < p.max_iter) {
     if (it != 0) {
       updated = 0;
       for (size_t v = 0; v < n; ++v) {
@@ -178,7 +181,10 @@ inline std::vector<double> reference_cugraph(std::vector<uint64_t> const& edges,
     for (size_t v = 0; v < n; ++v) { diff += std::fabs(next[v] - pr[v]); }
     pr.swap(next);
     ++it;
-    if (diff < epsilon) { break; }
+    /* NOTE: same rule as the benches. The reference runs max_iter and does
+     * not return early. ORIGINAL:
+     *   if (diff < epsilon) { break; }
+     */
   }
 
   if (iters_out != nullptr) { *iters_out = it; }
@@ -219,7 +225,10 @@ inline std::vector<double> reference_damped_l1(std::vector<uint64_t> const& edge
 
   int it       = 0;
   double moved = threshold + 1.0;
-  while (it < max_iter && moved > threshold) {
+  /* NOTE: the threshold is not the exit. ORIGINAL:
+   *   while (it < max_iter && moved > threshold) {
+   */
+  while (it < max_iter) {
     std::fill(curr.begin(), curr.end(), 0.0);
     for (size_t v = 0; v < n; ++v) {
       contri[v] = deg[v] == 0.0 ? 0.0 : pr[v] / deg[v];
@@ -289,7 +298,10 @@ inline std::vector<double> reference_custinger(std::vector<uint64_t> const& edge
 
   int it       = 0;
   double moved = threshold + 1.0;
-  while (it < max_iter && moved > threshold) {
+  /* NOTE: the threshold is not the exit. ORIGINAL:
+   *   while (it < max_iter && moved > threshold) {
+   */
+  while (it < max_iter) {
     // resetCurr and computeContribuitionPerVertex, over the queue only.
     for (size_t v = 0; v < n; ++v) {
       if (deg[v] == 0.0) { continue; }
@@ -407,7 +419,10 @@ inline std::vector<double> reference_gpma(std::vector<uint64_t> const& edges,
       acc += d * d;
     }
     dist_l2 = std::sqrt(acc);
-  } while (dist_l2 > thres && cnt < max_iter);
+  /* NOTE: dist_l2 is not the exit. ORIGINAL:
+   *   } while (dist_l2 > thres && cnt < max_iter);
+   */
+  } while (cnt < max_iter);
 
   if (iters_out != nullptr) { *iters_out = cnt; }
   return pr[cnt % 2];

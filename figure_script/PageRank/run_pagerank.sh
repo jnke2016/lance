@@ -94,20 +94,19 @@ ARRIVALS=""
 # graph_source.h.
 GRAPH_DIR=""
 
-# EVERY BASELINE RUNS THE PAGERANK ITS OWN AUTHORS WROTE, so only two of the
-# three parameters can be pinned, and the third must not be.
+# EVERY BASELINE RUNS THE PAGERANK ITS OWN AUTHORS WROTE. Damping and the
+# iteration count are the two parameters that mean the same thing everywhere,
+# so both are pinned here.
 #
-# The damping factor and the iteration ceiling mean the same thing everywhere,
-# so both are pinned here. The stop CONSTANT does not: these six stop on an L1
-# change over the whole vector, on a count of vertices that moved by more than
-# a fraction of their old rank, on the L2 distance between two normalised
-# vectors, and in one case on nothing at all. There is no value that means the
-# same thing to all of them, so no --pr_threshold is passed and each binary
-# uses the constant its own authors chose. Every one is printed in the log
-# header below and listed in the README.
+# NOTE: the iteration count is now exact. Each bench used to return as soon as
+# its own stop test fired, so Hornet quit near 16 iterations and LANCE near 45
+# on the same graph. There is still no shared --pr_threshold, because those
+# tests do not share a unit. The loops ignore them and run PR_MAX_ITER
+# iterations, which is the count faimGraph already ran. ORIGINAL: no threshold
+# was passed and each binary stopped on the constant its authors shipped.
 #
-# This is also why pr_ms cannot be read across baselines. See the README and
-# pagerank_report.h; the collector prints the recurrence beside every row.
+# pr_ms is the time for that many iterations. The recurrence is still printed
+# beside every row, because the updates themselves are not the same algorithm.
 PR_DELTA=0.85
 PR_MAX_ITER=50
 PR_FLAGS="--pr_delta ${PR_DELTA} --pr_max_iter ${PR_MAX_ITER}"
@@ -269,6 +268,8 @@ for s in ${SCALES}; do GRAPHS="${GRAPHS} rmat:${s}"; done
 if [ -n "${GRAPH_DIR}" ]; then
   for f in "${GRAPH_DIR}"/*; do
     [ -f "${f}" ] || continue
+    # NOTE 2026-10-03: it-* left out for now; it will be run later.
+    case "$(basename "${f}")" in it-*) continue ;; esac
     GRAPHS="${GRAPHS} file:${f}"
   done
 fi

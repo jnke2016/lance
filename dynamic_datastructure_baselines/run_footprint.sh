@@ -63,6 +63,8 @@ emit() {
   if [ -n "${GRAPH_DIR}" ]; then
     for f in "${GRAPH_DIR}"/*; do
       [ -f "${f}" ] || continue
+      # NOTE 2026-10-03: it-* left out for now; it will be run later.
+      case "$(basename "${f}")" in it-*) continue ;; esac
       emit --file "${f}"
     done
   fi

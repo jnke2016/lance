@@ -264,7 +264,12 @@ molt_pagerank_result_t molt_pagerank(
 
     result.iterations = iter + 1;
     result.residual   = diff;
-    if (diff < options.epsilon) { break; }
+    /* NOTE: the L1 test no longer ends the loop. Every baseline in the
+     * PageRank study runs exactly max_iterations, because each one shipped a
+     * different stop constant and the iteration counts were not comparable.
+     * The residual is still computed. ORIGINAL:
+     *   if (diff < options.epsilon) { break; }
+     */
   }
 
   return result;

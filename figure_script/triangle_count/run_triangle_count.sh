@@ -66,6 +66,10 @@ VERIFY=""
 # (ORIGINAL was a per-cell timeout). See run_one for the deadline logic.
 CAP=3600
 GRAPH_DIR=""
+# NOTE 2026-10-03: which files of --graphs to run, and a device that overrides
+# the GPU map for every baseline of this invocation. Defaults unchanged.
+GRAPH_GLOB="*"
+DEVICE=""
 
 # TWO BASELINES, NOT SIX, AND THAT IS THE FINDING RATHER THAN A GAP. Only
 # LANCE and cuStinger have a triangle count that can be driven over a graph
@@ -84,7 +88,9 @@ BASELINES="CUSTINGER MOLT"
 declare -A GPU=( [CUSTINGER]=1 [MOLT]=4 )
 
 # LANCE runs with the flags every other LANCE measurement in this project uses.
-LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool"
+# NOTE 2026-10-03: --deep_levels 1 added; every LANCE run uses it. ORIGINAL:
+#   LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool"
+LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool"
 
 # THE COUNT'S OWN PARAMETER IS NOT SHARED, for the same reason PageRank's stop
 # constant is not: it does not mean the same thing to both baselines.
@@ -128,6 +134,8 @@ while [ $# -gt 0 ]; do
     --verify)  VERIFY="--verify"; shift ;;
     --cap)     CAP="$2"; shift 2 ;;
     --graphs)  GRAPH_DIR="$2"; shift 2 ;;
+    --graph_glob) GRAPH_GLOB="$2"; shift 2 ;;
+    --device)  DEVICE="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -140,8 +148,15 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 GRAPHS=""
 for s in ${SCALES}; do GRAPHS="${GRAPHS} rmat:${s}"; done
 if [ -n "${GRAPH_DIR}" ]; then
-  for f in "${GRAPH_DIR}"/*; do
+  # NOTE 2026-10-03: the glob was fixed at *. ORIGINAL:
+  #   for f in "${GRAPH_DIR}"/*; do
+  for f in "${GRAPH_DIR}"/${GRAPH_GLOB}; do
     [ -f "${f}" ] || continue
+    # NOTE 2026-10-03: it-* left out for now; it will be run later. Named
+    # explicitly through --graph_glob, it runs.
+    if [ "${GRAPH_GLOB}" = "*" ]; then
+      case "$(basename "${f}")" in it-*) continue ;; esac
+    fi
     GRAPHS="${GRAPHS} file:${f}"
   done
 fi
@@ -182,7 +197,9 @@ WARM_BIN="$(echo "${TARGETS}" | tr ' ' '\n' | grep -v '^$' | head -1)"
 
 run_one() {
   local b="$1"
-  local dev="${GPU[$b]}"
+  # NOTE 2026-10-03: --device overrides the map. ORIGINAL:
+  #   local dev="${GPU[$b]}"
+  local dev="${DEVICE:-${GPU[$b]}}"
   # NOTE 2026-10-02: --only takes a list, as in every other runner, rather
   # than a single name. The old test compared the whole string to one
   # baseline, so `--only "MOLT CUSTINGER"` matched nothing and the sweep ran
@@ -267,4 +284,5 @@ for b in ${HAVE}; do
 done
 wait
 
-python3 "${HERE}/collect.py"
+# NOTE 2026-10-03: collect.py is not run from here. ORIGINAL:
+#   python3 "${HERE}/collect.py"

@@ -183,7 +183,7 @@ int main(int argc, char** argv)
   char note[220];
   std::snprintf(note, sizeof(note),
                 "inline=%d partition=%d iceberg=%d sector=%d rmm_pool=%d; push; "
-                "alpha=%.2f epsilon=%.1e max_iter=%d; dangling rank "
+                "alpha=%.2f epsilon=%.1e max_iter=%d; runs exactly max_iter, no early stop; dangling rank "
                 "redistributed; out-degree is the descriptor's own",
                 int(args.inline_low_degree), int(args.partition),
                 int(args.iceberg), int(args.sector), int(args.rmm_pool),

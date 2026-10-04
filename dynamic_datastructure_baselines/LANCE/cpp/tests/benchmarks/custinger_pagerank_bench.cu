@@ -126,7 +126,7 @@ int main(int argc, char** argv)
   char note[200];
   std::snprintf(note, sizeof(note),
                 "dynamic; push (Run ships the undirected operator); damp=%.2f "
-                "threshold=%.1e max_iter=%d; stops on the L1 change; queueZeros "
+                "threshold=%.1e max_iter=%d; runs exactly max_iter, no early stop; queueZeros "
                 "off, so a degree-0 vertex is never damped; expect_V is "
                 "non-isolated V",
                 double(host_pr.damp), double(host_pr.threshhold),
@@ -138,7 +138,11 @@ int main(int argc, char** argv)
     allVinG_TraverseVertices<StaticPageRankOperator::init>(custing, device_pr);
     length_t it  = 0;
     prType h_out = host_pr.threshhold + 1;
-    while (it < host_pr.iterationMax && h_out > host_pr.threshhold) {
+    /* NOTE: the threshold test is not the exit. Every baseline runs exactly
+     * iterationMax. The host copy of the residual stays. ORIGINAL:
+     *   while (it < host_pr.iterationMax && h_out > host_pr.threshhold) {
+     */
+    while (it < host_pr.iterationMax) {
       sync_device();
       allVinA_TraverseVertices<StaticPageRankOperator::resetCurr>(custing, device_pr, lb);
       allVinA_TraverseVertices<StaticPageRankOperator::computeContribuitionPerVertex>(

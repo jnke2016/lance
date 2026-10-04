@@ -201,6 +201,9 @@ while [ $# -gt 0 ]; do
     --device)   START_DEV="$2"; shift 2 ;;
     --cap)      CAP="$2"; shift 2 ;;
     --graphs)   GRAPH_DIR="$2"; shift 2 ;;
+    # NOTE 2026-10-03: where the logs go, so a real-world sweep can sit in
+    # logs/real-world beside the R-MAT logs. Default unchanged.
+    --log_dir)  LOGS="$2"; shift 2 ;;
     # Consumed in the first pass above; accepted here so it is not an error.
     --figure)   FIGURE="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -216,8 +219,14 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 TARGETS=""
 for s in ${SCALES}; do TARGETS="${TARGETS} rmat:${s}"; done
 if [ -n "${GRAPH_DIR}" ]; then
-  for f in "${GRAPH_DIR}"/*; do
+  # NOTE 2026-10-03: smallest file first, as run_insertion.sh, so the largest
+  # dataset cannot spend a baseline's 1 hr budget before the small ones run.
+  # ORIGINAL:
+  #   for f in "${GRAPH_DIR}"/*; do
+  for f in $(ls -Sr "${GRAPH_DIR}"/*); do
     [ -f "${f}" ] || continue
+    # NOTE 2026-10-03: it-* left out for now; it will be run later.
+    case "$(basename "${f}")" in it-*) continue ;; esac
     TARGETS="${TARGETS} file:${f}"
   done
 fi

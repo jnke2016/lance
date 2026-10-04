@@ -17,8 +17,7 @@
  * when to stop. src/algorithms/PR.cpp, faimGraph's own driver, hard-codes
  * `int iterations = 20` and ignores the return value. So `iters` here is
  * whatever --pr_max_iter says and is not a convergence measurement: faimGraph
- * always runs exactly that many iterations, where every other baseline in the
- * study stops when its own test is satisfied.
+ * always runs exactly that many iterations. Every other baseline does too.
  *
  * THE RETURN VALUE COULD NOT BE USED AS A STOP RULE ANYWAY. d_applyPageRank
  * stores `old - new`, a SIGNED difference, and algPageRankNaive sums it with

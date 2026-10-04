@@ -257,7 +257,7 @@ int main(int argc, char** argv)
   std::snprintf(note, sizeof(note),
                 "dynamic; weighted only; load_factor=%.2f; push; ported to "
                 "ParallelIterator; delta=%.2f threshold=%.3f max_iter=%d; "
-                "degrees maintained by the structure",
+                "runs exactly max_iter, no early stop; degrees maintained by the structure",
                 static_cast<double>(load_factor), params.delta, params.threshold,
                 params.max_iter);
 
@@ -353,7 +353,12 @@ int main(int argc, char** argv)
     unsigned long long moved = 1;
     auto const p0            = std::chrono::steady_clock::now();
     init_kernel<<<vert_grid, 256>>>(d_curr, d_next, d_deg, init_value, nodes);
-    while (moved != 0 && iters < params.max_iter) {
+    /* NOTE: moved == 0 is not the exit. The filter still writes every vertex;
+     * it only used to end the loop. Every baseline runs exactly max_iter.
+     * ORIGINAL:
+     *   while (moved != 0 && iters < params.max_iter) {
+     */
+    while (iters < params.max_iter) {
       if (iters != 0) {
         cudaMemset(d_updated, 0, sizeof(unsigned long long));
         filter_kernel<<<vert_grid, 256>>>(d_curr, d_next, d_deg,

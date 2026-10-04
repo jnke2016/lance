@@ -189,13 +189,20 @@ done
 # group per device and never two processes on one device at once, because a
 # baseline that shares a GPU competes for bandwidth with the one it is being
 # compared against.
-declare -A GPU=( [GPMA]=0 [LPMA]=0 [CUSTINGER]=1 [GUNROCK]=2 [FAIMGRAPH]=3 [MOLT]=4 [HORNET]=5 )
-GROUP0="GPMA LPMA"
-GROUP1="CUSTINGER"
-GROUP2="GUNROCK"
+# NOTE 2026-10-03: baselines run in pairs, one after the other on a device,
+# with LANCE and Hornet together; four devices instead of six. ORIGINAL:
+#   declare -A GPU=( [GPMA]=0 [LPMA]=0 [CUSTINGER]=1 [GUNROCK]=2 [FAIMGRAPH]=3 [MOLT]=4 [HORNET]=5 )
+#   GROUP0="GPMA LPMA"
+#   GROUP1="CUSTINGER"
+#   GROUP2="GUNROCK"
+#   GROUP3="FAIMGRAPH"
+#   GROUP4="MOLT"
+#   GROUP5="HORNET"
+declare -A GPU=( [MOLT]=0 [HORNET]=0 [GPMA]=1 [LPMA]=1 [CUSTINGER]=2 [GUNROCK]=2 [FAIMGRAPH]=3 )
+GROUP0="MOLT HORNET"
+GROUP1="GPMA LPMA"
+GROUP2="CUSTINGER GUNROCK"
 GROUP3="FAIMGRAPH"
-GROUP4="MOLT"
-GROUP5="HORNET"
 
 # A COLD DEVICE MEASURES ITS OWN CLOCK RAMP. Every percentage is its own
 # process, so without this the first window of each one pays CUDA context
@@ -233,6 +240,8 @@ while [ $# -gt 0 ]; do
     --verify)  VERIFY="--verify"; shift ;;
     --cap)     CAP="$2"; shift 2 ;;
     --graphs)  GRAPH_DIR="$2"; shift 2 ;;
+    # NOTE 2026-10-03: --log_dir sends the logs elsewhere, e.g. logs/real-world.
+    --log_dir) LOGS="$2"; shift 2 ;;
     --arrivals) ARRIVALS="$2"; shift 2 ;;
     --ratios)   RATIOS="$2"; shift 2 ;;
     # Consumed in the first pass above; accepted here so it is not an error.
@@ -277,8 +286,13 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 TARGETS=""
 for s in ${SCALES}; do TARGETS="${TARGETS} rmat:${s}"; done
 if [ -n "${GRAPH_DIR}" ]; then
-  for f in "${GRAPH_DIR}"/*; do
+  # NOTE 2026-10-03: smallest file first, so the small graphs are on the record
+  # before the large ones spend the budget. ORIGINAL:
+  #   for f in "${GRAPH_DIR}"/*; do
+  for f in $(ls -Sr "${GRAPH_DIR}"/*); do
     [ -f "${f}" ] || continue
+    # NOTE 2026-10-03: it-* left out for now; it will be run later.
+    case "$(basename "${f}")" in it-*) continue ;; esac
     TARGETS="${TARGETS} file:${f}"
   done
 fi
@@ -434,13 +448,15 @@ if [ -n "${ONLY}" ]; then
     _i=$((_i + 1))
   done
 else
+# NOTE 2026-10-03: four paired groups. ORIGINAL also ran:
+#   run_group 4 ${GROUP4} &
+#   run_group 5 ${GROUP5} &
 run_group 0 ${GROUP0} &
 run_group 1 ${GROUP1} &
 run_group 2 ${GROUP2} &
 run_group 3 ${GROUP3} &
-run_group 4 ${GROUP4} &
-run_group 5 ${GROUP5} &
 fi
 wait
 
-python3 "${HERE}/collect.py"
+# NOTE 2026-10-03: collect.py is not run from here. ORIGINAL:
+# python3 "${HERE}/collect.py"

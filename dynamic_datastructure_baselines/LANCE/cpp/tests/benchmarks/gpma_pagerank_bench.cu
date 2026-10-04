@@ -140,8 +140,8 @@ int main(int argc, char** argv)
   char note[220];
   std::snprintf(note, sizeof(note),
                 "dynamic; pull over out-neighbours divided by in-degree; q=%.2f "
-                "thres=%.1e max_iter=%d; seed 1.0; teleport (1-q) flat; stops on "
-                "the L2 distance of the normalised vectors; index is a host round trip",
+                "thres=%.1e max_iter=%d; seed 1.0; teleport (1-q) flat; runs exactly "
+                "max_iter, no early stop; index is a host round trip",
                 double(q), thres, args.pr_max_iter);
 
   auto const pcts   = scanning::parse_pcts(args.pcts);
@@ -240,7 +240,11 @@ int main(int argc, char** argv)
                           dist.begin(), thrust::minus<double>());
         norm2 = std::sqrt(thrust::transform_reduce(
           dist.begin(), dist.end(), square<double>(), 0.0, thrust::plus<double>()));
-      } while (norm2 > thres && cnt < bound);
+      /* NOTE: norm2 is not the exit. Every baseline runs exactly the bound,
+       * which is --pr_max_iter. The L2 distance is still computed. ORIGINAL:
+       *   } while (norm2 > thres && cnt < bound);
+       */
+      } while (cnt < bound);
       cudaDeviceSynchronize();
       return cnt;
     };

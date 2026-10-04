@@ -81,6 +81,9 @@ ONLY=""          # empty means every baseline the scale allows
 # choose baselines, load factors and skips are all keyed on scale and a file
 # has none.
 GRAPH_DIR=""
+# NOTE 2026-10-03: added, so a real-world sweep logs into its own directory
+# instead of beside the R-MAT logs under the same names.
+LOG_DIR="${HERE}/logs"
 
 # Every cell is run REPEATS times and collect.py reports the MINIMUM
 # insertion time of the group, with the relative standard deviation alongside
@@ -305,6 +308,7 @@ while [ $# -gt 0 ]; do
     # pass it, so a figure could be narrowed by scale but not by density.
     --edge_factor) EDGE_FACTOR="$2"; shift 2 ;;
     --graphs) GRAPH_DIR="$2"; shift 2 ;;
+    --log_dir) LOG_DIR="$2"; shift 2 ;;
     --device) DEVICE="$2"; shift 2 ;;
     --cap)    CAP="$2"; shift 2 ;;
     --cap_faimgraph) CAP_FAIMGRAPH="$2"; shift 2 ;;
@@ -456,7 +460,7 @@ skip_cell() {
   return 1
 }
 
-mkdir -p "${HERE}/logs" "${HERE}/results" "${HERE}/figures"
+mkdir -p "${LOG_DIR}" "${HERE}/results" "${HERE}/figures"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 
 # NOTE 2026-10-01: the log name and its header moved below, into the arrival
@@ -510,14 +514,18 @@ sweep_baseline() {
 local THIS="$1"
 DEVICE="$2"
 local tag="$3"
-LOG="${HERE}/logs/sweep_${tag}${THIS}_${STAMP}.log"
+# NOTE 2026-10-03: ${LOG_DIR}. ORIGINAL:
+#   LOG="${HERE}/logs/sweep_${tag}${THIS}_${STAMP}.log"
+LOG="${LOG_DIR}/sweep_${tag}${THIS}_${STAMP}.log"
 # NOTE 2026-10-02: one 1 hr TOTAL wall-clock budget per baseline, spanning BOTH
 # arrival models. The arrival loop at the bottom calls this function once per
 # model (I1, then I2), so a per-call local would give each model its own hour
 # (2 h per baseline). The deadline is therefore persisted in a per-baseline file
 # keyed by this run's STAMP: the first model creates it, the second reads the
 # same value, so I1+I2 together share the one hour.
-local __dlf="${HERE}/logs/.deadline_${THIS}_${STAMP}"
+# NOTE 2026-10-03: ${LOG_DIR}. ORIGINAL:
+#   local __dlf="${HERE}/logs/.deadline_${THIS}_${STAMP}"
+local __dlf="${LOG_DIR}/.deadline_${THIS}_${STAMP}"
 local __deadline
 if [ -s "${__dlf}" ]; then
   __deadline=$(cat "${__dlf}")
@@ -585,8 +593,13 @@ done
 # does not have, so a real-world cell that stalls or exhausts is recorded by
 # the cap rather than predicted by a skip rule.
 if [ -n "${GRAPH_DIR}" ]; then
-  for f in "${GRAPH_DIR}"/*; do
+  # NOTE 2026-10-03: smallest file first, as the R-MAT ladder runs smallest
+  # scale first; the glob ran them alphabetically. ORIGINAL:
+  #   for f in "${GRAPH_DIR}"/*; do
+  for f in $(ls -Sr "${GRAPH_DIR}"/*); do
     [ -f "${f}" ] || continue
+    # NOTE 2026-10-03: it-* left out for now; it will be run later.
+    case "$(basename "${f}")" in it-*) continue ;; esac
     g="$(basename "${f}")"
     for b in MOLT HORNET CUSTINGER FAIMGRAPH GUNROCK GPMA LPMA; do
       # NOTE 2026-10-02: see the R-MAT loop above. ORIGINAL:
@@ -662,4 +675,4 @@ for _arr in ${ARRIVALS:-_}; do
   fi
   wait
 done
-echo "logs: ${HERE}/logs/sweep_*${STAMP}.log"
+echo "logs: ${LOG_DIR}/sweep_*${STAMP}.log"
