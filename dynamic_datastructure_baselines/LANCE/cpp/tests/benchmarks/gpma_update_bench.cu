@@ -221,6 +221,12 @@ int main(int argc, char** argv)
                                static_cast<int64_t>(n_del));
     cudaDeviceSynchronize();
 
+    // NOTE 2026-10-04: update_gpma sorts and compacts its key vector in
+    // place, so after the fused call u_keys + n_win no longer holds the
+    // expiring keys. count_live reads this copy instead.
+    DEV_VEC_KEY del_keys(u_keys.begin() + n_win, u_keys.end());
+    cudaDeviceSynchronize();
+
     auto const insert_edges   = static_cast<int64_t>(n_win);
     auto const expect_removed = graph_src::delete_expected_removed(source, w);
 
@@ -235,7 +241,8 @@ int main(int argc, char** argv)
                                      thrust::raw_pointer_cast(gpma.values.data()),
                                      gpma.segment_length,
                                      gpma.tree_height,
-                                     thrust::raw_pointer_cast(u_keys.data()) + n_win,
+                                     // ORIGINAL: thrust::raw_pointer_cast(u_keys.data()) + n_win,
+                                     thrust::raw_pointer_cast(del_keys.data()),
                                      d_found,
                                      static_cast<int64_t>(n_del));
       cudaDeviceSynchronize();

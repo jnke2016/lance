@@ -121,7 +121,10 @@ GRAPH_DIR=""
 # uses. All three lookup modes are run and each emits its own row, because
 # molt_lookup_mode_t is three trades rather than a tuning ladder: see the
 # header on it in molt_probe.cuh.
-LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool --lookup_mode all"
+# NOTE 2026-10-03: --deep_levels 1 added; scale 25 under burst stopped on the
+# level cap without it. ORIGINAL:
+#   LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_pool --lookup_mode all"
+LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --deep_levels 1 --rmm_pool --lookup_mode all"
 
 # Hornet once, scanning. It ships no way to sort a vertex's block: its only
 # sorting entry points, getCSR and getCOO, flatten the graph into a fresh COO
@@ -131,11 +134,16 @@ LANCE_FLAGS="--inline_low_degree 1 --partition 1 --iceberg 1 --sector 1 --rmm_po
 # its slab pool is allocated eagerly at 8 GiB and would crowd a neighbour.
 # Within a group the baselines run one after the other, never together, so a
 # row is never measured on a device that is serving someone else.
-declare -A GPU=( [MOLT]=0 [HORNET]=0 [GPMA]=1 [LPMA]=1 [CUSTINGER]=2 [FAIMGRAPH]=2 [GUNROCK]=3 )
+# NOTE 2026-10-04: real-world rerun on two devices, LANCE with Hornet; cuStinger
+# and LPMA left out (no data, wrong results). ORIGINAL:
+#   declare -A GPU=( [MOLT]=0 [HORNET]=0 [GPMA]=1 [LPMA]=1 [CUSTINGER]=2 [FAIMGRAPH]=2 [GUNROCK]=3 )
+#   GROUP0="MOLT HORNET"
+#   GROUP1="GPMA LPMA"
+#   GROUP2="CUSTINGER FAIMGRAPH"
+#   GROUP3="GUNROCK"
+declare -A GPU=( [MOLT]=0 [HORNET]=0 [GPMA]=1 [FAIMGRAPH]=1 [GUNROCK]=1 )
 GROUP0="MOLT HORNET"
-GROUP1="GPMA LPMA"
-GROUP2="CUSTINGER FAIMGRAPH"
-GROUP3="GUNROCK"
+GROUP1="GPMA FAIMGRAPH GUNROCK"
 
 # THE TWO ARRIVAL MODELS THE WHOLE PAPER USES, named so that a figure asks for
 # a model instead of restating four flags. The same two definitions appear in
@@ -230,6 +238,8 @@ while [ $# -gt 0 ]; do
     --only)    ONLY="$2"; shift 2 ;;
     --cap)     CAP="$2"; shift 2 ;;
     --graphs)  GRAPH_DIR="$2"; shift 2 ;;
+    # NOTE 2026-10-04: added, so a real-world run keeps its own log directory.
+    --log_dir) LOGS="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -262,7 +272,10 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 TARGETS=""
 for s in ${SCALES}; do TARGETS="${TARGETS} rmat:${s}"; done
 if [ -n "${GRAPH_DIR}" ]; then
-  for f in "${GRAPH_DIR}"/*; do
+  # NOTE 2026-10-04: smallest file first, so the small graphs are on the record
+  # before the large ones spend the budget. ORIGINAL:
+  #   for f in "${GRAPH_DIR}"/*; do
+  for f in $(ls -Sr "${GRAPH_DIR}"/*); do
     [ -f "${f}" ] || continue
     # NOTE 2026-10-03: it-* left out for now; it will be run later.
     case "$(basename "${f}")" in it-*) continue ;; esac
@@ -447,10 +460,13 @@ sweep_one() {
       _d=$((_d + 1))
     done
   else
+    # NOTE 2026-10-04: two groups, see the GPU map. ORIGINAL:
+    #   run_group 0 ${GROUP0} &
+    #   run_group 1 ${GROUP1} &
+    #   run_group 2 ${GROUP2} &
+    #   run_group 3 ${GROUP3} &
     run_group 0 ${GROUP0} &
     run_group 1 ${GROUP1} &
-    run_group 2 ${GROUP2} &
-    run_group 3 ${GROUP3} &
   fi
   wait
 }
@@ -468,4 +484,5 @@ for _arr in ${ARRIVALS:-_}; do
   sweep_one
 done
 
-python3 "${HERE}/collect.py"
+# NOTE 2026-10-04: collect.py not run. ORIGINAL:
+#   python3 "${HERE}/collect.py"

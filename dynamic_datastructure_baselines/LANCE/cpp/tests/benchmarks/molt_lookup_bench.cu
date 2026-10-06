@@ -132,6 +132,9 @@ int main(int argc, char** argv)
       args.partition,
       args.iceberg,
       args.sector);
+  // Set after the build, as in molt_insert_bench.cu: create_molt_graph does not
+  // grow levels, so the cap only matters to the windows inserted below.
+  graph.set_allow_deep_levels(args.deep_levels);
   handle.sync_stream();
 
   // THE LADDER, and the batch it is cut from; see scan_stages.h.
@@ -206,10 +209,11 @@ int main(int argc, char** argv)
 
   char note[192];
   std::snprintf(note, sizeof(note),
-                "inline=%d partition=%d iceberg=%d sector=%d rmm_pool=%d queries=%lld "
-                "hot=%.2f order=%s",
+                "inline=%d partition=%d iceberg=%d sector=%d deep_levels=%d rmm_pool=%d "
+                "queries=%lld hot=%.2f order=%s",
                 int(args.inline_low_degree), int(args.partition),
-                int(args.iceberg), int(args.sector), int(args.rmm_pool),
+                int(args.iceberg), int(args.sector), int(args.deep_levels),
+                int(args.rmm_pool),
                 static_cast<long long>(n_q), args.stream_hot, args.stream_order);
 
   std::vector<mode_entry_t> modes;

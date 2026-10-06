@@ -9,6 +9,12 @@
  * enumeration reads the whole level-structured capacity and keeps the live
  * slots. LPMA holds its levels as separate arrays, so the scan walks the
  * level pointers rather than one flat run.
+ *
+ * NOTE/LIMITATION 2026-10-05: LPMA's fixed rebalance scratch
+ * (MAX_UPDATE_WIDTH in rpma.cuh) is too small on soc-twitter-2010 at 1% I2
+ * and 10% I1. update_rpma prints "MAX UPDATE WIDTH AT LEAST ..." and skips the
+ * rebalance, so those inserts are lost and scanned_E falls short of expect_E
+ * by up to about 1,300 edges: ok=0 is LPMA's, not this harness's.
  */
 
 #include "benchmarks/bench_args.h"

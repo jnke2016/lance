@@ -123,6 +123,11 @@ int main(int argc, char** argv)
   // because CSRData derives the last three by pointer arithmetic and frees
   // the block in its destructor.
   size_t const blob = size_t{V} + 1 + E + V + V + 1;
+  // NOTE 2026-10-04: marked before d_blob is allocated, because faimGraph's
+  // CSRData frees d_blob inside initializeMemory; marked after it, the freed
+  // block was subtracted from faimGraph's own footprint. ORIGINAL position:
+  // below the GraphParser, see the NOTE there.
+  auto const before_build = insertion::device_used_bytes();
   vertex_t* d_blob  = nullptr;
   cudaMalloc(&d_blob, blob * sizeof(vertex_t));
   cudaMemcpy(d_blob, csr.offsets, (size_t{V} + 1) * sizeof(vertex_t), cudaMemcpyDeviceToDevice);
@@ -132,7 +137,8 @@ int main(int argc, char** argv)
   auto config = make_config(args.device);
   std::unique_ptr<GraphParser> parser(new GraphParser(std::string{"unused"}));
 
-  auto const before_build = insertion::device_used_bytes();
+  // NOTE 2026-10-04: moved above the d_blob allocation. ORIGINAL:
+  //   auto const before_build = insertion::device_used_bytes();
 
   using FG = faimGraph<VertexData, VertexUpdate, EdgeData, EdgeDataUpdate>;
   auto const t0 = std::chrono::steady_clock::now();

@@ -491,11 +491,19 @@ run_case() {
   #   stream="--stream_windows ${STREAM_WINDOWS} --stream_hot ${STREAM_HOT} --stream_order ${STREAM_ORDER}"
   [ "${STREAM_WINDOWS}" -gt 0 ] && \
     stream="--stream_windows ${STREAM_WINDOWS} --stream_hot ${STREAM_HOT} --stream_order ${STREAM_ORDER} --stream_shape ${STREAM_SHAPE}"
+  # NOTE 2026-10-04: GUNROCK runs the 8 GiB slab-pool binary
+  # (SLABHASH_LOG_NUM_MEM_BLOCKS=11, see LANCE/cpp/CMakeLists.txt) on the
+  # gunrock_bigpool_cell cells only, where the shipped 1 GiB pool spins once
+  # exhausted; the caller sets GR_BIG=1 for those. The log keeps the GUNROCK
+  # name. ORIGINAL, in the docker exec below:
+  #   timeout ${cap} ./${bench}_INSERTION_BENCH $* --batch_gamma ${BATCH_GAMMA} ${stream}
+  local bin="${bench}"
+  [ "${bench}" = "GUNROCK" ] && [ "${GR_BIG:-0}" = "1" ] && bin="GUNROCK_BIGPOOL"
   docker exec -e CUDA_VISIBLE_DEVICES="${DEVICE}" "${CONTAINER}" bash -lc "
     source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
     cd ${BUILD}
     export LD_PRELOAD=\$PWD/libcugraph.so ${EXTRA_ENV:-}
-    timeout ${cap} ./${bench}_INSERTION_BENCH $* --batch_gamma ${BATCH_GAMMA} ${stream}
+    timeout ${cap} ./${bin}_INSERTION_BENCH $* --batch_gamma ${BATCH_GAMMA} ${stream}
   " >> "${LOG}" 2>&1
   echo "rc_${bench}=$?" >> "${LOG}"
 }
@@ -563,7 +571,10 @@ for s in ${SCALES}; do
       for rep in $(seq 1 "${reps}"); do
         echo "----- ${b} s${s} pct=${p} rep=${rep}" >> "${LOG}"
         if [ "${b}" = "GUNROCK" ] || [ "${b}" = "GUNROCK_BIGPOOL" ]; then
-          EXTRA_ENV="GUNROCK_LOAD_FACTOR=${lf}" run_case "${b}" \
+          # NOTE 2026-10-04: GR_BIG added, see run_case. ORIGINAL:
+          #   EXTRA_ENV="GUNROCK_LOAD_FACTOR=${lf}" run_case "${b}" \
+          _big=0; gunrock_bigpool_cell "${s}" "${p}" && _big=1
+          GR_BIG="${_big}" EXTRA_ENV="GUNROCK_LOAD_FACTOR=${lf}" run_case "${b}" \
             --rmat_scale "${s}" --rmat_edge_factor "${EDGE_FACTOR}" --pct "${p}"
         else
           EXTRA_ENV="" run_case "${b}" \

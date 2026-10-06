@@ -111,6 +111,16 @@ const KEY_TYPE DST_AND_TIME_END = (KEY_TYPE(NBR_END) << DST_SHIFT) | TIME_MASK;
 const SIZE_TYPE WINDOW_LENGTH = 100000;
 
 //pre allocated data size
+// NOTE/LIMITATION 2026-10-05: rebalance_batch refuses a rebalance wider than
+// this ("MAX UPDATE WIDTH AT LEAST ...") and returns without doing it, which
+// leaves the structure corrupt. Figure 2's sliding window hits it at R-MAT
+// s23-s25 I2 with 50 windows (2^28, then 2^29 slots asked) and at s26. Raising
+// it to 2^28 and 2^29 removed the message but s23 I2 still crashed on slide 2
+// with an illegal access after compact_kernel in rebalancing_kernel, so it was
+// left as shipped and those cells are reported as LPMA failures.
+// Figure 3's scan hits the same limit on soc-twitter-2010 at 1% I2 and 10%
+// I1: the skipped rebalance drops the inserts routed to it, the run finishes,
+// and the scan misses up to about 1,300 edges (7 cells ok=0).
 const unsigned long MAX_UPDATE_WIDTH = 32L << 22;
 
 const SIZE_TYPE MAX_BLOCKS_NUM = 96 * 8;
@@ -453,6 +463,9 @@ void locate_leaf_kernel_mixed(KEY_PTR key_ptrs[], VALUE_PTR value_ptrs[], SIZE_T
     	}
     	//SIZE_TYPE prefix = (seg_length << (tree_height - idx)) - seg_length + (lane << (tree_height - idx + 1));
         SIZE_TYPE prefix = GET_LINEAR_IDX(idx, lane, tree_height);
+        // NOTE/LIMITATION 2026-10-05: commented out upstream, so update_rpma
+        // never applies a VALUE_NONE delete; the entry is merged in beside the
+        // live key. LPMA deletes only by timestamp (thres).
         //prefix = handle_del_mod(block_key_ptrs, block_value_ptrs, seg_length, key, value, prefix, idx, lane);
         leaf[i] = prefix;
 		}else{
@@ -1753,6 +1766,10 @@ void rebuild_rpma(RPMA &rpma, DEV_VEC_KEY &update_keys, DEV_VEC_VALUE &update_va
         SIZE_TYPE BLOCKS_NUM = CALC_BLOCKS_NUM(THREADS_NUM,SIZE_TYPE(update_size));
         memcpy_kernel<KEY_TYPE> <<<THREADS_NUM, BLOCKS_NUM>>>(d_keys + h_compacted_size, RAW_PTR(update_keys), SIZE_TYPE(update_size));
         cErr(cudaDeviceSynchronize());
+        // NOTE/LIMITATION 2026-10-05: upstream copies update_values.size()
+        // values, not update_size, so it overruns d_values when the whole
+        // payload exceeds new_size - h_compacted_size. Measured on R-MAT s20
+        // at the base build (illegal access); left as shipped.
         memcpy_kernel<VALUE_TYPE> <<<THREADS_NUM, BLOCKS_NUM>>>(d_values + h_compacted_size, RAW_PTR(update_values), SIZE_TYPE(update_values.size()));
         cErr(cudaDeviceSynchronize());
 

@@ -356,7 +356,13 @@ run_group() {
             else
               bin="${b}_UPDATE_BENCH"
               [ "${b}" = "GUNROCK" ] && bin="$(gunrock_bin)"
-              docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
+              # NOTE/FIXME 2026-10-04: NEVER turn HORNET_DEDUP_GRAPH on. With
+              # Hornet's removeGraphDuplicates=true, hornet.insert inserts
+              # nothing (scale 8: live 2194 -> 10 over 10 slides, ok=0 every
+              # slide); with it off, ok=1 and drift=0. Batch dedup stays on.
+              # Only HORNET_UPDATE_BENCH reads it. ORIGINAL:
+              #   docker exec -e CUDA_VISIBLE_DEVICES="${dev}" "${CONTAINER}" bash -lc "
+              docker exec -e CUDA_VISIBLE_DEVICES="${dev}" -e HORNET_DEDUP_GRAPH=0 "${CONTAINER}" bash -lc "
                 source /opt/conda/etc/profile.d/conda.sh && conda activate ${CONDA_ENV}
                 cd ${BUILD}
                 timeout ${__rem} ./${bin} ${common}" >> "${log}" 2>&1

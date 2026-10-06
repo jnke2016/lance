@@ -36,6 +36,19 @@
  * NO INDEX: insertion leaves the levels ordered and that cost is inside
  * LPMA's reported insertion time, so index_ms is 0 honestly rather than by
  * omission.
+ *
+ * NOTE 2026-10-05: UNDER --lookup_history slide, LPMA EXPIRES BY TIMESTAMP,
+ * as lpma_update_bench.cu does. update_rpma never applies a VALUE_NONE entry,
+ * so the VALUE_NONE expiry this bench used left every expired edge live and
+ * the structure grew by a window per slide. Each base edge now carries the
+ * slide that expires it plus one, every other key carries TIME_MASK, slide w
+ * passes thres = w + 2, and the queries carry TIME_MASK so they match the
+ * unexpired keys. --lookup_history insert is unchanged.
+ *
+ * LIMITATIONS, LPMA's own (see the notes in rpma.cuh and lpma_update_bench.cu):
+ *   - 9 timestamp bits with the wide vertex fields, so at most 510 slides.
+ *   - MAX_UPDATE_WIDTH: a rebalance that needs more scratch is skipped, and
+ *     the edges routed to it are lost, which a lookup reports as missing.
  */
 
 #include "benchmarks/bench_args.h"
@@ -49,6 +62,9 @@
 
 #include <thrust/device_vector.h>
 #include <thrust/fill.h>
+#include <thrust/set_operations.h>
+#include <thrust/sort.h>
+#include <thrust/transform.h>
 
 #include <chrono>
 #include <cstdint>
@@ -136,6 +152,20 @@ __global__ void pack_kernel(int32_t const* srcs,
   }
 }
 
+// NOTE 2026-10-05: lpma_update_bench.cu's pack_time_kernel, unchanged:
+// pack_kernel with a timestamp in the low TIME_MASK bits.
+__global__ void pack_time_kernel(int32_t const* srcs,
+                                 int32_t const* dsts,
+                                 KEY_TYPE* keys,
+                                 int64_t n,
+                                 KEY_TYPE time)
+{
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    keys[i] = (static_cast<KEY_TYPE>(srcs[i]) << SRC_SHIFT) |
+              (static_cast<KEY_TYPE>(dsts[i]) << DST_SHIFT) | (time & TIME_MASK);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -152,22 +182,24 @@ int main(int argc, char** argv)
 
   auto const before_build = lookup::device_used_bytes();
 
-  DEV_VEC_KEY base_keys(static_cast<size_t>(base.num_edges));
-  DEV_VEC_VALUE base_vals(static_cast<size_t>(base.num_edges), 1);
-  pack_kernel<<<1024, 256>>>(
-    base.d_srcs, base.d_dsts, thrust::raw_pointer_cast(base_keys.data()), base.num_edges);
-  cudaDeviceSynchronize();
-
-  RPMA rpma;
-  init_csr_rpma(rpma, static_cast<SIZE_TYPE>(base.num_vertices));
-  cudaDeviceSynchronize();
-
-  // update_rpma's query arguments are required and unused for insertion, as in
-  // lpma_scan_bench.cu.
-  DEV_VEC_KEY q_base(static_cast<size_t>(base.num_edges));
-  DEV_VEC_VALUE qf_base(static_cast<size_t>(base.num_edges), 0);
-  update_rpma(rpma, base_keys, base_vals, q_base, qf_base, 0);
-  cudaDeviceSynchronize();
+  // NOTE 2026-10-05: the build moved below delete_init, because under slide
+  // each base edge's timestamp is the slide that expires it. ORIGINAL, here:
+  //   DEV_VEC_KEY base_keys(static_cast<size_t>(base.num_edges));
+  //   DEV_VEC_VALUE base_vals(static_cast<size_t>(base.num_edges), 1);
+  //   pack_kernel<<<1024, 256>>>(
+  //     base.d_srcs, base.d_dsts, thrust::raw_pointer_cast(base_keys.data()), base.num_edges);
+  //   cudaDeviceSynchronize();
+  //
+  //   RPMA rpma;
+  //   init_csr_rpma(rpma, static_cast<SIZE_TYPE>(base.num_vertices));
+  //   cudaDeviceSynchronize();
+  //
+  //   // update_rpma's query arguments are required and unused for insertion, as in
+  //   // lpma_scan_bench.cu.
+  //   DEV_VEC_KEY q_base(static_cast<size_t>(base.num_edges));
+  //   DEV_VEC_VALUE qf_base(static_cast<size_t>(base.num_edges), 0);
+  //   update_rpma(rpma, base_keys, base_vals, q_base, qf_base, 0);
+  //   cudaDeviceSynchronize();
 
   auto const pcts    = scanning::parse_pcts(args.pcts);
   auto const slices  = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
@@ -187,6 +219,7 @@ int main(int argc, char** argv)
   // window, and an expired one would make that answer false. See
   // graph_source.h.
   auto const slide = std::strcmp(args.lookup_history, "slide") == 0;
+  int n_plan       = 0;
   if (slide) {
     // THE ARRIVALS CANNOT OUTNUMBER THE BASE. delete_init indexes its expiry
     // permutation modulo the base size, so a stream larger than the graph
@@ -203,7 +236,8 @@ int main(int argc, char** argv)
       graph_src::destroy(source);
       return 1;
     }
-    auto const n_plan = graph_src::delete_init(
+    // ORIGINAL: auto const n_plan = graph_src::delete_init(
+    n_plan = graph_src::delete_init(
       source, graph_src::DeleteFrom::base, graph_src::QueryMix::hits, 0, 20261001u);
     if (n_plan < static_cast<int>(slices.size())) {
       std::fprintf(stderr,
@@ -213,7 +247,74 @@ int main(int argc, char** argv)
       graph_src::destroy(source);
       return 1;
     }
+    // NOTE 2026-10-05: one timestamp per slide, plus TIME_MASK for the edges
+    // no slide expires; see the note at the top.
+    if (n_plan > static_cast<int>(TIME_MASK) - 1) {
+      std::fprintf(stderr,
+                   "lookup: %d slides need %d timestamps but LPMA's key holds %llu; use 510 "
+                   "windows or fewer\n",
+                   n_plan,
+                   n_plan + 1,
+                   static_cast<unsigned long long>(TIME_MASK) + 1);
+      graph_src::destroy(source);
+      return 1;
+    }
   }
+
+  // THE BASE BUILD. Under insert the keys carry no timestamp, as before. Under
+  // slide, delete_window(w)'s edges carry w + 1 and the rest of the base, the
+  // multiset difference of the base and the expiry plan, carries TIME_MASK,
+  // as in lpma_update_bench.cu.
+  DEV_VEC_KEY base_keys(static_cast<size_t>(base.num_edges));
+  DEV_VEC_VALUE base_vals(static_cast<size_t>(base.num_edges), 1);
+  if (!slide) {
+    pack_kernel<<<1024, 256>>>(
+      base.d_srcs, base.d_dsts, thrust::raw_pointer_cast(base_keys.data()), base.num_edges);
+    cudaDeviceSynchronize();
+  } else {
+    int64_t off = 0;
+    for (int w = 0; w < n_plan; ++w) {
+      auto const del = graph_src::delete_window(source, w);
+      pack_time_kernel<<<1024, 256>>>(del.d_srcs, del.d_dsts, RAW_PTR(base_keys) + off,
+                                      del.num_edges, static_cast<KEY_TYPE>(w + 1));
+      off += del.num_edges;
+    }
+    DEV_VEC_KEY all_base(static_cast<size_t>(base.num_edges));
+    pack_kernel<<<1024, 256>>>(base.d_srcs, base.d_dsts, RAW_PTR(all_base), base.num_edges);
+    DEV_VEC_KEY expiring(base_keys.begin(), base_keys.begin() + off);
+    cudaDeviceSynchronize();
+    thrust::transform(expiring.begin(), expiring.end(), expiring.begin(),
+                      [] __device__(KEY_TYPE k) { return k & ~TIME_MASK; });
+    thrust::sort(all_base.begin(), all_base.end());
+    thrust::sort(expiring.begin(), expiring.end());
+    auto const rest_end = thrust::set_difference(
+      all_base.begin(), all_base.end(), expiring.begin(), expiring.end(), base_keys.begin() + off);
+    auto const n_rest = static_cast<int64_t>(rest_end - (base_keys.begin() + off));
+    if (off + n_rest != base.num_edges) {
+      std::fprintf(stderr,
+                   "lookup: the expiry plan holds %lld edges and %lld base edges remain, which "
+                   "is not the base's %lld\n",
+                   static_cast<long long>(off),
+                   static_cast<long long>(n_rest),
+                   static_cast<long long>(base.num_edges));
+      graph_src::destroy(source);
+      return 1;
+    }
+    thrust::transform(base_keys.begin() + off, base_keys.end(), base_keys.begin() + off,
+                      [] __device__(KEY_TYPE k) { return k | TIME_MASK; });
+    cudaDeviceSynchronize();
+  }
+
+  RPMA rpma;
+  init_csr_rpma(rpma, static_cast<SIZE_TYPE>(base.num_vertices));
+  cudaDeviceSynchronize();
+
+  // update_rpma's query arguments are required and unused for insertion, as in
+  // lpma_scan_bench.cu.
+  DEV_VEC_KEY q_base(static_cast<size_t>(base.num_edges));
+  DEV_VEC_VALUE qf_base(static_cast<size_t>(base.num_edges), 0);
+  update_rpma(rpma, base_keys, base_vals, q_base, qf_base, 0);
+  cudaDeviceSynchronize();
 
   auto const mix  = (std::strcmp(args.lookup_mix, "hits") == 0)   ? graph_src::QueryMix::hits
                     : (std::strcmp(args.lookup_mix, "misses") == 0) ? graph_src::QueryMix::misses
@@ -232,8 +333,15 @@ int main(int argc, char** argv)
   auto const q       = graph_src::queries(source);
 
   // The queries in LPMA's own key form, packed once outside the timer.
+  // NOTE 2026-10-05: under slide every unexpired key carries TIME_MASK, so the
+  // queries do too, or no stored key would equal them. ORIGINAL, both modes:
+  //   pack_kernel<<<1024, 256>>>(q.d_srcs, q.d_dsts, thrust::raw_pointer_cast(q_keys.data()), n_q);
   DEV_VEC_KEY q_keys(static_cast<size_t>(n_q));
-  pack_kernel<<<1024, 256>>>(q.d_srcs, q.d_dsts, thrust::raw_pointer_cast(q_keys.data()), n_q);
+  if (slide) {
+    pack_time_kernel<<<1024, 256>>>(q.d_srcs, q.d_dsts, RAW_PTR(q_keys), n_q, TIME_MASK);
+  } else {
+    pack_kernel<<<1024, 256>>>(q.d_srcs, q.d_dsts, thrust::raw_pointer_cast(q_keys.data()), n_q);
+  }
   cudaDeviceSynchronize();
 
   // The answer LPMA writes: one flag per query, set to 1 where the key is
@@ -281,27 +389,41 @@ int main(int argc, char** argv)
     int fused = 0;
 
     if (slide) {
-      auto const del   = graph_src::delete_window(source, sl.w);
-      auto const n_del = static_cast<size_t>(del.num_edges);
-
-      DEV_VEC_KEY u_keys(n_win + n_del);
-      DEV_VEC_VALUE u_vals(n_win + n_del);
-      thrust::fill(u_vals.begin(), u_vals.begin() + n_win, static_cast<VALUE_TYPE>(1));
-      thrust::fill(u_vals.begin() + n_win, u_vals.end(), VALUE_NONE);
-      pack_kernel<<<1024, 256>>>(win.d_srcs, win.d_dsts,
-                                 thrust::raw_pointer_cast(u_keys.data()),
-                                 static_cast<int64_t>(n_win));
-      if (n_del > 0) {
-        pack_kernel<<<1024, 256>>>(del.d_srcs, del.d_dsts,
-                                   thrust::raw_pointer_cast(u_keys.data()) + n_win,
-                                   static_cast<int64_t>(n_del));
-      }
-      DEV_VEC_KEY u_q(n_win + n_del);
-      DEV_VEC_VALUE u_qf(n_win + n_del, 0);
+      // NOTE 2026-10-05: the payload is the arrivals alone, stamped TIME_MASK;
+      // the expiry is the thres argument of the same call, which drops every
+      // key stamped w + 1 or lower. ORIGINAL:
+      //   auto const del   = graph_src::delete_window(source, sl.w);
+      //   auto const n_del = static_cast<size_t>(del.num_edges);
+      //
+      //   DEV_VEC_KEY u_keys(n_win + n_del);
+      //   DEV_VEC_VALUE u_vals(n_win + n_del);
+      //   thrust::fill(u_vals.begin(), u_vals.begin() + n_win, static_cast<VALUE_TYPE>(1));
+      //   thrust::fill(u_vals.begin() + n_win, u_vals.end(), VALUE_NONE);
+      //   pack_kernel<<<1024, 256>>>(win.d_srcs, win.d_dsts,
+      //                              thrust::raw_pointer_cast(u_keys.data()),
+      //                              static_cast<int64_t>(n_win));
+      //   if (n_del > 0) {
+      //     pack_kernel<<<1024, 256>>>(del.d_srcs, del.d_dsts,
+      //                                thrust::raw_pointer_cast(u_keys.data()) + n_win,
+      //                                static_cast<int64_t>(n_del));
+      //   }
+      //   DEV_VEC_KEY u_q(n_win + n_del);
+      //   DEV_VEC_VALUE u_qf(n_win + n_del, 0);
+      //   cudaDeviceSynchronize();
+      //
+      //   auto const u0 = std::chrono::steady_clock::now();
+      //   update_rpma(rpma, u_keys, u_vals, u_q, u_qf, 0);
+      DEV_VEC_KEY u_keys(n_win);
+      DEV_VEC_VALUE u_vals(n_win, static_cast<VALUE_TYPE>(1));
+      pack_time_kernel<<<1024, 256>>>(win.d_srcs, win.d_dsts, RAW_PTR(u_keys),
+                                      static_cast<int64_t>(n_win), TIME_MASK);
+      DEV_VEC_KEY u_q(n_win);
+      DEV_VEC_VALUE u_qf(n_win, 0);
       cudaDeviceSynchronize();
+      auto const thres = static_cast<SIZE_TYPE>(sl.w + 2);
 
       auto const u0 = std::chrono::steady_clock::now();
-      update_rpma(rpma, u_keys, u_vals, u_q, u_qf, 0);
+      update_rpma(rpma, u_keys, u_vals, u_q, u_qf, thres);
       cudaDeviceSynchronize();
       auto const u1 = std::chrono::steady_clock::now();
       update_ms     = std::chrono::duration<double, std::milli>(u1 - u0).count();

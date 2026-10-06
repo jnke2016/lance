@@ -43,6 +43,21 @@
  *
  * A TOMBSTONE IS REUSED ONLY BY A REBALANCE, as in GPMA, so freed_GiB is slot
  * capacity a later rebalance can reclaim rather than anything released now.
+ *
+ * NOTE 2026-10-04: THE VALUE_NONE DELETE ABOVE DOES NOT WORK and is no
+ * longer used. update_rpma never applies a VALUE_NONE entry, so the expiring
+ * edge stayed live. LPMA expires by timestamp instead: see the note above the
+ * base build in main. An expired key is physically dropped only when a later
+ * rebalance compacts its segment, which is what reuse=on_rebalance records.
+ *
+ * LIMITATIONS, all LPMA's own, left as shipped (see the notes in rpma.cuh):
+ *   - 9 timestamp bits with the wide vertex fields, so at most 510 slides;
+ *     5000 windows is refused below.
+ *   - rebuild_rpma overruns d_values at R-MAT s20's base build.
+ *   - MAX_UPDATE_WIDTH: R-MAT s23-s25 I2 with 50 windows and s26 crash in
+ *     the rebalance; raising it to 2^28 and 2^29 did not fix s23 I2.
+ *   - R-MAT s27 fails a 25.4 GB allocation.
+ *   - soc-twitter-2010 I2 with 50 windows crashes the same way as s24 I2.
  */
 
 #include "benchmarks/bench_args.h"
@@ -56,6 +71,9 @@
 
 #include <thrust/device_vector.h>
 #include <thrust/fill.h>
+#include <thrust/set_operations.h>
+#include <thrust/sort.h>
+#include <thrust/transform.h>
 
 #include <algorithm>
 #include <chrono>
@@ -68,13 +86,17 @@
 namespace {
 
 // lpma_lookup_bench.cu's kernel, unchanged.
+// NOTE 2026-10-04: takes thres, because LPMA's liveness is a timestamp test
+// (key & TIME_MASK) >= thres, the one its compaction and scan apply.
+// ORIGINAL signature had no thres.
 __global__ void lookup_kernel(KEY_PTR* levels_key,
                               VALUE_PTR* levels_value,
                               SIZE_TYPE seg_length,
                               SIZE_TYPE tree_height,
                               KEY_TYPE const* q,
                               VALUE_TYPE* flag,
-                              int64_t n)
+                              int64_t n,
+                              KEY_TYPE thres)
 {
   auto const stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
@@ -110,7 +132,8 @@ __global__ void lookup_kernel(KEY_PTR* levels_key,
     VALUE_TYPE hit = 0;
     for (SIZE_TYPE k = 0; k < seg_length; ++k) {
       if (levels_key[idx][lane + k] == key) {
-        hit = (levels_value[idx][lane + k] != VALUE_NONE) ? 1 : 0;
+        // ORIGINAL: hit = (levels_value[idx][lane + k] != VALUE_NONE) ? 1 : 0;
+        hit = (levels_value[idx][lane + k] != VALUE_NONE && (key & TIME_MASK) >= thres) ? 1 : 0;
         break;
       }
     }
@@ -126,6 +149,19 @@ __global__ void pack_kernel(int32_t const* srcs,
   for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
     keys[i] = (static_cast<KEY_TYPE>(srcs[i]) << SRC_SHIFT) |
               (static_cast<KEY_TYPE>(dsts[i]) << DST_SHIFT);
+  }
+}
+
+// pack_kernel with a timestamp in the low TIME_MASK bits.
+__global__ void pack_time_kernel(int32_t const* srcs,
+                                 int32_t const* dsts,
+                                 KEY_TYPE* keys,
+                                 int64_t n,
+                                 KEY_TYPE time)
+{
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    keys[i] = (static_cast<KEY_TYPE>(srcs[i]) << SRC_SHIFT) |
+              (static_cast<KEY_TYPE>(dsts[i]) << DST_SHIFT) | (time & TIME_MASK);
   }
 }
 
@@ -145,20 +181,22 @@ int main(int argc, char** argv)
 
   auto const before_build = update::device_used_bytes();
 
-  DEV_VEC_KEY base_keys(static_cast<size_t>(base.num_edges));
-  DEV_VEC_VALUE base_vals(static_cast<size_t>(base.num_edges), 1);
-  pack_kernel<<<1024, 256>>>(
-    base.d_srcs, base.d_dsts, thrust::raw_pointer_cast(base_keys.data()), base.num_edges);
-  cudaDeviceSynchronize();
-
-  RPMA rpma;
-  init_csr_rpma(rpma, static_cast<SIZE_TYPE>(base.num_vertices));
-  cudaDeviceSynchronize();
-
-  DEV_VEC_KEY q_base(static_cast<size_t>(base.num_edges));
-  DEV_VEC_VALUE qf_base(static_cast<size_t>(base.num_edges), 0);
-  update_rpma(rpma, base_keys, base_vals, q_base, qf_base, 0);
-  cudaDeviceSynchronize();
+  // NOTE 2026-10-04: the build moved below delete_init, because each base
+  // edge's timestamp is the slide that expires it. ORIGINAL, here:
+  //   DEV_VEC_KEY base_keys(static_cast<size_t>(base.num_edges));
+  //   DEV_VEC_VALUE base_vals(static_cast<size_t>(base.num_edges), 1);
+  //   pack_kernel<<<1024, 256>>>(
+  //     base.d_srcs, base.d_dsts, thrust::raw_pointer_cast(base_keys.data()), base.num_edges);
+  //   cudaDeviceSynchronize();
+  //
+  //   RPMA rpma;
+  //   init_csr_rpma(rpma, static_cast<SIZE_TYPE>(base.num_vertices));
+  //   cudaDeviceSynchronize();
+  //
+  //   DEV_VEC_KEY q_base(static_cast<size_t>(base.num_edges));
+  //   DEV_VEC_VALUE qf_base(static_cast<size_t>(base.num_edges), 0);
+  //   update_rpma(rpma, base_keys, base_vals, q_base, qf_base, 0);
+  //   cudaDeviceSynchronize();
 
   auto const pcts   = scanning::parse_pcts(args.pcts);
   auto const slices = scanning::plan(pcts, args.windows, args.stream_hot, source, args.stream_order);
@@ -198,6 +236,72 @@ int main(int argc, char** argv)
     return 1;
   }
 
+  // NOTE 2026-10-04: LPMA EXPIRES BY TIMESTAMP, NOT BY VALUE_NONE. Its
+  // update path never applies a VALUE_NONE entry (handle_del_mod is commented
+  // out upstream in locate_leaf_kernel_mixed), so the empty value was stored
+  // beside the live key and nothing was removed. What LPMA drops is every key
+  // with (key & TIME_MASK) < thres, the mechanism its own test.cu uses. So a
+  // base edge carries the slide that expires it plus one, every other edge
+  // carries TIME_MASK, and slide w passes thres = w + 2. TIME_MASK is 511
+  // with the wide vertex fields, which caps the run at 510 slides.
+  if (n_pipeline > static_cast<int>(TIME_MASK) - 1) {
+    std::fprintf(stderr,
+                 "update: %d slides need %d timestamps but LPMA's key holds %llu; use 510 "
+                 "windows or fewer\n",
+                 n_pipeline,
+                 n_pipeline + 1,
+                 static_cast<unsigned long long>(TIME_MASK) + 1);
+    graph_src::destroy(source);
+    return 1;
+  }
+
+  DEV_VEC_KEY base_keys(static_cast<size_t>(base.num_edges));
+  DEV_VEC_VALUE base_vals(static_cast<size_t>(base.num_edges), 1);
+  {
+    int64_t off = 0;
+    for (int w = 0; w < n_pipeline; ++w) {
+      auto const del = graph_src::delete_window(source, w);
+      pack_time_kernel<<<1024, 256>>>(del.d_srcs, del.d_dsts, RAW_PTR(base_keys) + off,
+                                      del.num_edges, static_cast<KEY_TYPE>(w + 1));
+      off += del.num_edges;
+    }
+    // THE BASE EDGES NO SLIDE EXPIRES, as the multiset difference of the base
+    // and the expiry plan on the untimed keys.
+    DEV_VEC_KEY all_base(static_cast<size_t>(base.num_edges));
+    pack_kernel<<<1024, 256>>>(base.d_srcs, base.d_dsts, RAW_PTR(all_base), base.num_edges);
+    DEV_VEC_KEY expiring(base_keys.begin(), base_keys.begin() + off);
+    cudaDeviceSynchronize();
+    thrust::transform(expiring.begin(), expiring.end(), expiring.begin(),
+                      [] __device__(KEY_TYPE k) { return k & ~TIME_MASK; });
+    thrust::sort(all_base.begin(), all_base.end());
+    thrust::sort(expiring.begin(), expiring.end());
+    auto const rest_end = thrust::set_difference(
+      all_base.begin(), all_base.end(), expiring.begin(), expiring.end(), base_keys.begin() + off);
+    auto const n_rest = static_cast<int64_t>(rest_end - (base_keys.begin() + off));
+    if (off + n_rest != base.num_edges) {
+      std::fprintf(stderr,
+                   "update: the expiry plan holds %lld edges and %lld base edges remain, which "
+                   "is not the base's %lld\n",
+                   static_cast<long long>(off),
+                   static_cast<long long>(n_rest),
+                   static_cast<long long>(base.num_edges));
+      graph_src::destroy(source);
+      return 1;
+    }
+    thrust::transform(base_keys.begin() + off, base_keys.end(), base_keys.begin() + off,
+                      [] __device__(KEY_TYPE k) { return k | TIME_MASK; });
+    cudaDeviceSynchronize();
+  }
+
+  RPMA rpma;
+  init_csr_rpma(rpma, static_cast<SIZE_TYPE>(base.num_vertices));
+  cudaDeviceSynchronize();
+
+  DEV_VEC_KEY q_base(static_cast<size_t>(base.num_edges));
+  DEV_VEC_VALUE qf_base(static_cast<size_t>(base.num_edges), 0);
+  update_rpma(rpma, base_keys, base_vals, q_base, qf_base, 0);
+  cudaDeviceSynchronize();
+
   int64_t max_del = 0;
   for (int w = 0; w < n_pipeline; ++w) {
     max_del = std::max<int64_t>(max_del, graph_src::delete_window(source, w).num_edges);
@@ -208,7 +312,8 @@ int main(int argc, char** argv)
 
   char note[208];
   std::snprintf(note, sizeof(note),
-                "hot=%.2f order=%s lpma_update_with_VALUE_NONE reuse=on_rebalance slot_bytes=%zu",
+                // ORIGINAL: "hot=%.2f order=%s lpma_update_with_VALUE_NONE reuse=on_rebalance slot_bytes=%zu",
+                "hot=%.2f order=%s lpma_timestamp_expiry reuse=on_rebalance slot_bytes=%zu",
                 args.stream_hot, args.stream_order, sizeof(KEY_TYPE) + sizeof(VALUE_TYPE));
 
   auto const n_stream = static_cast<int>(slices.size());
@@ -223,27 +328,41 @@ int main(int argc, char** argv)
     auto const n_win = static_cast<size_t>(win.num_edges);
     auto const n_del = static_cast<size_t>(del.num_edges);
 
-    // ONE ARRAY, ARRIVALS THEN EXPIRATIONS. LPMA inherits GPMA's update
-    // contract, so the empty value beside a key is the deletion and one call
-    // carries both halves. Packed outside the timer.
-    DEV_VEC_KEY u_keys(n_win + n_del);
-    DEV_VEC_VALUE u_vals(n_win + n_del);
-    thrust::fill(u_vals.begin(), u_vals.begin() + n_win, static_cast<VALUE_TYPE>(1));
-    thrust::fill(u_vals.begin() + n_win, u_vals.end(), VALUE_NONE);
-    pack_kernel<<<1024, 256>>>(
-      win.d_srcs, win.d_dsts, RAW_PTR(u_keys), win.num_edges);
-    pack_kernel<<<1024, 256>>>(
-      del.d_srcs, del.d_dsts, RAW_PTR(u_keys) + n_win, static_cast<int64_t>(n_del));
+    // NOTE 2026-10-04: the payload is the arrivals alone, stamped TIME_MASK so
+    // no slide expires them; the expiry is the thres argument of the same
+    // call, which drops every key stamped w + 1 or lower. The expiring keys
+    // are kept with their stamps for the check. ORIGINAL:
+    //   DEV_VEC_KEY u_keys(n_win + n_del);
+    //   DEV_VEC_VALUE u_vals(n_win + n_del);
+    //   thrust::fill(u_vals.begin(), u_vals.begin() + n_win, static_cast<VALUE_TYPE>(1));
+    //   thrust::fill(u_vals.begin() + n_win, u_vals.end(), VALUE_NONE);
+    //   pack_kernel<<<1024, 256>>>(
+    //     win.d_srcs, win.d_dsts, RAW_PTR(u_keys), win.num_edges);
+    //   pack_kernel<<<1024, 256>>>(
+    //     del.d_srcs, del.d_dsts, RAW_PTR(u_keys) + n_win, static_cast<int64_t>(n_del));
+    //   cudaDeviceSynchronize();
+    //   DEV_VEC_KEY u_q(n_win + n_del);
+    //   DEV_VEC_VALUE u_qf(n_win + n_del, 0);
+    DEV_VEC_KEY u_keys(n_win);
+    DEV_VEC_VALUE u_vals(n_win, static_cast<VALUE_TYPE>(1));
+    pack_time_kernel<<<1024, 256>>>(win.d_srcs, win.d_dsts, RAW_PTR(u_keys), win.num_edges, TIME_MASK);
+    DEV_VEC_KEY d_keys(n_del);
+    pack_time_kernel<<<1024, 256>>>(del.d_srcs, del.d_dsts, RAW_PTR(d_keys),
+                                    static_cast<int64_t>(n_del), static_cast<KEY_TYPE>(w + 1));
     cudaDeviceSynchronize();
 
     // update_rpma's own scratch, which it needs sized to the payload.
-    DEV_VEC_KEY u_q(n_win + n_del);
-    DEV_VEC_VALUE u_qf(n_win + n_del, 0);
+    DEV_VEC_KEY u_q(n_win);
+    DEV_VEC_VALUE u_qf(n_win, 0);
+
+    auto const thres_before = static_cast<SIZE_TYPE>(w + 1);
+    auto const thres        = static_cast<SIZE_TYPE>(w + 2);
 
     auto const insert_edges   = static_cast<int64_t>(n_win);
     auto const expect_removed = graph_src::delete_expected_removed(source, w);
 
-    auto const count_live = [&]() -> int64_t {
+    // ORIGINAL: count_live() read RAW_PTR(u_keys) + n_win with no thres.
+    auto const count_live = [&](SIZE_TYPE t) -> int64_t {
       if (n_del == 0) { return 0; }
       thrust::fill(d_flag.begin(), d_flag.begin() + n_del, static_cast<VALUE_TYPE>(0));
       cudaDeviceSynchronize();
@@ -251,9 +370,10 @@ int main(int argc, char** argv)
                                    RAW_PTR(rpma.levels_value_ptr_array),
                                    rpma.segment_length,
                                    rpma.tree_height,
-                                   RAW_PTR(u_keys) + n_win,
+                                   RAW_PTR(d_keys),
                                    RAW_PTR(d_flag),
-                                   static_cast<int64_t>(n_del));
+                                   static_cast<int64_t>(n_del),
+                                   static_cast<KEY_TYPE>(t));
       cudaDeviceSynchronize();
       cudaMemcpy(h_flag.data(), RAW_PTR(d_flag), n_del * sizeof(VALUE_TYPE),
                  cudaMemcpyDeviceToHost);
@@ -263,47 +383,31 @@ int main(int argc, char** argv)
     };
 
     // OUTSIDE THE TIMER, both of them.
-    auto const before_live = count_live();
+    auto const before_live = count_live(thres_before);
 
+    // NOTE 2026-10-04: both modes are one call, since the expiry has no call
+    // of its own; --fuse 0 reports it as delete_ms 0. ORIGINAL: --fuse 1 ran
+    // update_rpma(rpma, u_keys, u_vals, u_q, u_qf, 0) on arrivals plus
+    // VALUE_NONE expirations, and --fuse 0 ran the expirations as their own
+    // update_rpma call with VALUE_NONE values, then the arrivals.
     double insert_ms = -1.0;
     double delete_ms = -1.0;
     double fused_ms  = -1.0;
-    if (args.fuse) {
+    {
       auto const t0 = std::chrono::steady_clock::now();
-      update_rpma(rpma, u_keys, u_vals, u_q, u_qf, 0);
+      update_rpma(rpma, u_keys, u_vals, u_q, u_qf, thres);
       cudaDeviceSynchronize();
       auto const t1 = std::chrono::steady_clock::now();
-      fused_ms      = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    } else {
-      // THE SAME TWO PAYLOADS AS TWO CALLS, so what the fusion is worth is a
-      // measurement rather than an argument. They are copied into their own
-      // containers because update_rpma takes whole vectors and cannot be
-      // handed a range, and the copies are outside the timers.
-      DEV_VEC_KEY w_keys(u_keys.begin(), u_keys.begin() + n_win);
-      DEV_VEC_VALUE w_vals(n_win, 1);
-      DEV_VEC_KEY w_q(n_win);
-      DEV_VEC_VALUE w_qf(n_win, 0);
-      DEV_VEC_KEY d_keys(u_keys.begin() + n_win, u_keys.end());
-      DEV_VEC_VALUE d_vals(n_del, VALUE_NONE);
-      DEV_VEC_KEY d_q(n_del);
-      DEV_VEC_VALUE d_qf(n_del, 0);
-      cudaDeviceSynchronize();
-
-      // EXPIRE FIRST, THEN ADMIT, the order the paper states.
-      auto const d0 = std::chrono::steady_clock::now();
-      update_rpma(rpma, d_keys, d_vals, d_q, d_qf, 0);
-      cudaDeviceSynchronize();
-      auto const d1 = std::chrono::steady_clock::now();
-      delete_ms     = std::chrono::duration<double, std::milli>(d1 - d0).count();
-
-      auto const i0 = std::chrono::steady_clock::now();
-      update_rpma(rpma, w_keys, w_vals, w_q, w_qf, 0);
-      cudaDeviceSynchronize();
-      auto const i1 = std::chrono::steady_clock::now();
-      insert_ms     = std::chrono::duration<double, std::milli>(i1 - i0).count();
+      auto const ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      if (args.fuse) {
+        fused_ms = ms;
+      } else {
+        insert_ms = ms;
+        delete_ms = 0.0;
+      }
     }
 
-    auto const still_present = count_live();
+    auto const still_present = count_live(thres);
     auto const removed       = before_live - still_present;
     live += insert_edges - removed;
 
