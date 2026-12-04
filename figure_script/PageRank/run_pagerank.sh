@@ -55,6 +55,13 @@ VERIFY=""
 # NOTE 2026-10-02: CAP is now a 1 hr TOTAL wall-clock budget PER BASELINE
 # (ORIGINAL was a per-cell timeout). See run_one for the deadline logic.
 CAP=3600
+# NOTE 2026-10-06: per-baseline budget, estimated from the 2026-10-03 trend
+# scaled to 50 iterations; the 1 h CAP cut off faimGraph, GPMA and Gunrock.
+# --cap still overrides all six. ORIGINAL: every baseline used CAP=3600.
+declare -A CAP_B=( [MOLT]=3600 [HORNET]=3600 [CUSTINGER]=3600 [FAIMGRAPH]=9000 [GPMA]=9000 [GUNROCK]=14400 )
+# NOTE 2026-10-06: cells that crashed on 2026-10-03 (not budget cuts) are not
+# rerun. ORIGINAL: no skip list.
+SKIP_CELLS="GPMA:s26 CUSTINGER:s27 HORNET:s27:p10"
 
 # HOW THE BATCH ARRIVES. NOTE 2026-10-01: added. Every bench here has always
 # parsed these four, and this script never passed any of them, so every row in
@@ -124,7 +131,13 @@ BASELINES="GPMA CUSTINGER GUNROCK FAIMGRAPH MOLT HORNET"
 # One group per device and never two processes on one device at once, because a
 # baseline that shares a GPU competes for bandwidth with the one it is being
 # compared against.
-declare -A GPU=( [GPMA]=0 [CUSTINGER]=1 [GUNROCK]=2 [FAIMGRAPH]=3 [MOLT]=4 [HORNET]=5 )
+# NOTE 2026-11-29: GPUs 0, 4, 5 and 6 are held by other jobs, so only 1, 2, 3
+# and 7 are used. Six baselines on four devices run as two --only rounds, so
+# FAIMGRAPH and GPMA share 1 and 2 with round-one baselines but never at the
+# same time: round 1 "MOLT HORNET CUSTINGER GUNROCK", round 2 "FAIMGRAPH GPMA".
+# ORIGINAL:
+#   declare -A GPU=( [GPMA]=0 [CUSTINGER]=1 [GUNROCK]=2 [FAIMGRAPH]=3 [MOLT]=4 [HORNET]=5 )
+declare -A GPU=( [MOLT]=1 [HORNET]=2 [CUSTINGER]=3 [GUNROCK]=7 [FAIMGRAPH]=1 [GPMA]=2 )
 
 # A COLD DEVICE MEASURES ITS OWN CLOCK RAMP. Every percentage is its own
 # process, so without this the first window of each one pays CUDA context
@@ -229,7 +242,9 @@ while [ $# -gt 0 ]; do
     --windows) WINDOWS="$2"; shift 2 ;;
     --only)    ONLY="$2"; shift 2 ;;
     --verify)  VERIFY="--verify"; shift ;;
-    --cap)     CAP="$2"; shift 2 ;;
+    # NOTE 2026-10-06: --cap also overrides the per-baseline budgets.
+    # ORIGINAL: --cap)     CAP="$2"; shift 2 ;;
+    --cap)     CAP="$2"; for _k in "${!CAP_B[@]}"; do CAP_B[$_k]="$2"; done; shift 2 ;;
     --graphs)  GRAPH_DIR="$2"; shift 2 ;;
     # NOTE 2026-10-01: the seven below are new; the seven above are unchanged.
     --figure)   FIGURE="$2"; shift 2 ;;
@@ -349,7 +364,8 @@ run_one() {
   if [ -s "${__dlf}" ]; then
     __deadline=$(cat "${__dlf}")
   else
-    __deadline=$(( $(date +%s) + CAP ))
+    # NOTE 2026-10-06: ORIGINAL: __deadline=$(( $(date +%s) + CAP ))
+    __deadline=$(( $(date +%s) + ${CAP_B[$b]:-${CAP}} ))
     echo "${__deadline}" > "${__dlf}"
   fi
   for t in ${GRAPHS}; do
@@ -373,9 +389,14 @@ run_one() {
     for p in ${PCTS}; do
       local __rem=$(( __deadline - $(date +%s) ))
       if [ ${__rem} -le 0 ]; then
-        echo "${b} ${tag} p${p} SKIPPED (1h total budget spent)"
+        echo "${b} ${tag} p${p} SKIPPED (total budget spent)"
         continue
       fi
+      # NOTE 2026-10-06: skip list, see SKIP_CELLS.
+      case " ${SKIP_CELLS} " in
+        *" ${b}:${tag} "*|*" ${b}:${tag}:p${p} "*)
+          echo "${b} ${tag} p${p} SKIPPED (crashed on 2026-10-03)"; continue ;;
+      esac
       # NOTE 2026-10-01: the log name carries the figure and the arrival
       # model, because a run under --figure 6 and a run under the defaults
       # differ in both and used to produce the same filename. ORIGINAL:
@@ -453,4 +474,5 @@ for _arr in ${ARRIVALS:-_}; do
   sweep_one
 done
 
-python3 "${HERE}/collect.py"
+# NOTE 2026-11-29: collect.py is not run from here. ORIGINAL:
+#   python3 "${HERE}/collect.py"

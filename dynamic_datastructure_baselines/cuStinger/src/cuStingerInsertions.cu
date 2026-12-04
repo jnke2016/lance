@@ -231,6 +231,13 @@ __global__ void deviceRemoveInsertedDuplicates(cuStinger* custing, BatchUpdateDa
 			length_t ret =  atomicSub(d_utilized+src, 1);
 			if(ret>0){
 				d_adj[src]->dst[relPos] = d_adj[src]->dst[ret-1];
+				/* NOTE 2026-10-05 (IPDPS, MAIN ALGORITHM CHANGED): the vacated
+				 * last slot kept a valid edge id past used, which the next
+				 * batch's sweeps can read as a present or duplicate edge. It
+				 * is reset to DELETION_MARKER, see deviceCopyMultipleAdjacencies.
+				 * ORIGINAL: only the move above.
+				 */
+				d_adj[src]->dst[ret-1] = DELETION_MARKER;
 			}
 		}
 	}

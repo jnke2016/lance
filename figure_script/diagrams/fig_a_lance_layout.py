@@ -166,7 +166,7 @@ def main():
 
     cell(ax, cls_x, y_v, cls_w, bh, "32 B", fw="bold")
     cell(ax, lv_x, y_v, lv_w, bh, "1")
-    addr_cell(ax, addr_x, y_v, addr_w, bh, "0x180 | 0 bkt")
+    addr_cell(ax, addr_x, y_v, addr_w, bh, "idx 0 | 0 bkt")
     h_arrow(ax, addr_x + addr_w, arr_x1, y_v + bh / 2)
     bucket(
         ax, store_x, y_v, bw, bh, 5, "32 B", "5/8",
@@ -175,7 +175,7 @@ def main():
 
     cell(ax, cls_x, y_w, cls_w, bh, "128 B", fw="bold")
     cell(ax, lv_x, y_w, lv_w, bh, "1")
-    addr_cell(ax, addr_x, y_w, addr_w, bh, "0x800 | 2 bkts")
+    addr_cell(ax, addr_x, y_w, addr_w, bh, "idx 1 | 2 bkts")
     h_arrow(ax, addr_x + addr_w, arr_x1, y_w + bh / 2)
     occ = (32, 18)
     labs = ("32/32", "18/32")

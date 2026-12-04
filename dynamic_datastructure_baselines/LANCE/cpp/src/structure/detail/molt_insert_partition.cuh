@@ -260,15 +260,28 @@ __global__ static void molt_partition_publish_kernel(
     // Walk to the group holding level `levels`, hanging a continuation off the
     // last row if that level starts one.
     auto slot = levels;
-    while (slot >= molt_row_levels) {
-      if (slot == molt_row_levels) {
-        growth_rows[row * stride + molt_row_levels].base = new_row[s] + 1u;
-        row                                              = new_row[s];
-        slot                                             = 0;
-        break;
+    if (molt_row_levels == 1u && levels == 1u) {
+      // molt_row_slots == 2: the head row (new_row[s]) names only level 0, so
+      // level 1 opens a SECOND, also-newly-allocated row at new_row[s] + 1. The
+      // general walk below assumes the head has room for level 1 (row_levels >= 2)
+      // and links the single new row as new_row[s]; here the head itself is new, so
+      // the continuation target is new_row[s] + 1 instead. A continuation stores
+      // `1 + row`, hence the extra + 1u on top of the row index.
+      auto const cont = static_cast<uint64_t>(new_row[s]) + 1u;
+      growth_rows[row * stride + molt_row_levels].base = static_cast<uint32_t>(cont + 1u);
+      row                                              = cont;
+      slot                                             = 0;
+    } else {
+      while (slot >= molt_row_levels) {
+        if (slot == molt_row_levels) {
+          growth_rows[row * stride + molt_row_levels].base = new_row[s] + 1u;
+          row                                              = new_row[s];
+          slot                                             = 0;
+          break;
+        }
+        row = static_cast<uint64_t>(growth_rows[row * stride + molt_row_levels].base) - 1u;
+        slot -= molt_row_levels;
       }
-      row = static_cast<uint64_t>(growth_rows[row * stride + molt_row_levels].base) - 1u;
-      slot -= molt_row_levels;
     }
     growth_rows[row * stride + slot] = molt_level_t{static_cast<uint32_t>(level_base[s]),
                                                     static_cast<uint32_t>(level_buckets[s])};
@@ -426,7 +439,7 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
     if (w.size() >= want) { return; }
     auto const was = w.size();
     w.resize(want, stream);
-    thrust::fill(policy, w.begin() + was, w.end(), uint16_t{0});
+    thrust::fill(policy, w.begin() + was, w.end(), molt_overflow_word_t{0});
   };
   size_overflow();
 
@@ -694,7 +707,15 @@ edge_t molt_insert_partitioned(raft::handle_t const& handle,
                         auto const levels = growth.levels_at(
                           molt_height(desc[v].locator),
                           static_cast<uint64_t>(molt_root(desc[v].locator)));
-                        if (levels == 1u) { return 1u; }
+                        if (levels == 1u) {
+                          // molt_row_slots == 2 (row_levels == 1): the head row
+                          // names only level 0, so the first spill must ALSO
+                          // allocate the continuation row that holds level 1. For
+                          // row_levels >= 2 the head still has room for level 1 and
+                          // one row is enough.
+                          if (molt_row_levels == 1u) { return 2u; }
+                          return 1u;
+                        }
                         return (levels % molt_row_levels == 0u) ? 1u : 0u;
                       });
     auto const n_new =

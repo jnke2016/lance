@@ -70,4 +70,4 @@ dependencies:
 - sphinxcontrib-websupport
 - ucxx==0.52.*,>=0.0.0a0
 - wheel
-name: ipdps_cuda-129_arch-x86_64
+name: dynamic-graph

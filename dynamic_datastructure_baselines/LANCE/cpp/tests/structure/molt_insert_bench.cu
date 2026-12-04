@@ -186,7 +186,7 @@ molt_footprint_t molt_footprint(graph_t& graph, size_t num_vertices)
 
   f.growth_rows  = static_cast<double>(graph.growth_rows().size()) * sizeof(cugraph::molt_level_t);
 
-  auto const dir = static_cast<double>(graph.overflow_words().size()) * sizeof(uint16_t);
+  auto const dir = static_cast<double>(graph.overflow_words().size()) * sizeof(cugraph::molt_overflow_word_t);
 
   auto const fixed = static_cast<double>(sizeof(cugraph::molt_descriptor_t)) * num_vertices +
                      f.growth_rows + dir;

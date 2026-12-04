@@ -236,6 +236,9 @@ while [ $# -gt 0 ]; do
     --arrivals) ARRIVALS="$2"; shift 2 ;;
     --edge_factor) EDGE_FACTOR="$2"; shift 2 ;;
     --only)    ONLY="$2"; shift 2 ;;
+    # NOTE: first device of the --only spread, mirroring run_update.sh, so a
+    # LANCE-only sweep can be pinned to a free GPU instead of landing on 0.
+    --device)  START_DEV="$2"; shift 2 ;;
     --cap)     CAP="$2"; shift 2 ;;
     --graphs)  GRAPH_DIR="$2"; shift 2 ;;
     # NOTE 2026-10-04: added, so a real-world run keeps its own log directory.
@@ -450,7 +453,7 @@ _${ARRIVAL:-${STREAM_ORDER}}_${HISTORY}_${STAMP}.log"
 # on a device at once. ORIGINAL: the body was the four run_group lines only.
 sweep_one() {
   if [ -n "${ONLY}" ]; then
-    local _d=0
+    local _d="${START_DEV:-0}"
     for _b in ${ONLY}; do
       if [ -z "${GPU[${_b}]+x}" ]; then
         echo "unknown baseline in --only: ${_b}" >&2

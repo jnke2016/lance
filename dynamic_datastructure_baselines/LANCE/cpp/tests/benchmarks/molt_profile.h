@@ -53,6 +53,35 @@ namespace molt_profile {
 
 inline constexpr int max_height = 32;
 
+/**
+ * @brief The number of levels a vertex actually carries.
+ *
+ * The locator's height field is overloaded three ways and the raw bits are not
+ * a level count:
+ *   - Inline vertices keep keys in lane 1, not a locator, so the height bits
+ *     are payload. They own no block and no level; reported as v_inline.
+ *   - Unpartitioned vertices store a literal level count (1 = single leaf,
+ *     up to molt_max_inline_levels for a chain).
+ *   - Partitioned vertices store a REVERSED sentinel in heights 21..31:
+ *     molt_partition_levels(h) = 32 - h levels (h=31 -> 1 level, h=21 -> the
+ *     "elsewhere" code, 11+). Reading the raw height here is what produced the
+ *     spurious h25..h31 spike.
+ *
+ * Returns -1 for inline vertices (so they fall out of the level histogram) and
+ * the decoded level count otherwise (0 for an empty vertex).
+ */
+__device__ inline int molt_profile_levels(cugraph::molt_descriptor_t const& dd)
+{
+  using desc_t = cugraph::molt_descriptor_t;
+  if ((dd.degree & desc_t::inline_bit) != 0) return -1;  // inline: no block, no level
+  auto const h =
+    static_cast<uint32_t>((dd.locator >> desc_t::height_shift) & desc_t::height_mask);
+  if (cugraph::molt_is_partitioned(h)) {
+    return static_cast<int>(cugraph::molt_partition_levels(h));
+  }
+  return static_cast<int>(h);
+}
+
 struct Snapshot {
   // pool, in 32 B units, one entry per size class
   std::vector<uint64_t> units;
@@ -109,30 +138,32 @@ Snapshot take(raft::handle_t const& handle,
 
   s.growth_row_bytes =
     const_cast<graph_t&>(graph).growth_rows().size() * sizeof(cugraph::molt_level_t);
-  s.overflow_bytes = const_cast<graph_t&>(graph).overflow_words().size() * sizeof(uint16_t);
+  s.overflow_bytes =
+    const_cast<graph_t&>(graph).overflow_words().size() * sizeof(cugraph::molt_overflow_word_t);
   s.descriptor_bytes = n * sizeof(desc_t);
   s.live_edges       = static_cast<int64_t>(graph.number_of_edges());
 
-  // --- height histogram -----------------------------------------------------
+  // --- level histogram ------------------------------------------------------
+  // Bucketed by the DECODED level count (molt_profile_levels), not the raw
+  // height field, which is overloaded (see molt_profile_levels). Inline
+  // vertices return -1 and fall out; they are reported as v_inline instead.
   // One pass per bucket is n*32 reads, which at scale 26 is cheap beside the
   // insertion itself and keeps this free of a custom kernel.
   s.height_hist.assign(max_height, 0);
-  for (int h = 0; h < max_height; ++h) {
-    s.height_hist[h] = thrust::count_if(
+  for (int lv = 0; lv < max_height; ++lv) {
+    s.height_hist[lv] = thrust::count_if(
       policy,
       thrust::make_counting_iterator<size_t>(0),
       thrust::make_counting_iterator<size_t>(n),
-      [d, h] __device__(size_t i) {
-        return static_cast<int>((d[i].locator >> desc_t::height_shift) & desc_t::height_mask) == h;
-      });
+      [d, lv] __device__(size_t i) { return molt_profile_levels(d[i]) == lv; });
   }
   int64_t total = 0, weighted = 0;
-  for (int h = 0; h < max_height; ++h) {
-    if (s.height_hist[h]) { s.max_h = static_cast<uint32_t>(h); }
-    total += s.height_hist[h];
-    weighted += s.height_hist[h] * h;
-    if (h > 1) s.vertices_with_levels += s.height_hist[h];
-    if (h > static_cast<int>(cugraph::molt_row_levels)) s.rows_beyond_first += s.height_hist[h];
+  for (int lv = 0; lv < max_height; ++lv) {
+    if (s.height_hist[lv]) { s.max_h = static_cast<uint32_t>(lv); }
+    total += s.height_hist[lv];
+    weighted += s.height_hist[lv] * lv;
+    if (lv > 1) s.vertices_with_levels += s.height_hist[lv];
+    if (lv > static_cast<int>(cugraph::molt_row_levels)) s.rows_beyond_first += s.height_hist[lv];
   }
   s.mean_h        = total ? static_cast<double>(weighted) / static_cast<double>(total) : 0.0;
   s.vertices_empty = s.height_hist[0];
@@ -152,9 +183,10 @@ Snapshot take(raft::handle_t const& handle,
       thrust::make_counting_iterator<size_t>(0),
       thrust::make_counting_iterator<size_t>(n),
       [d, p] __device__(size_t i) {
-        auto const h = static_cast<uint8_t>((d[i].locator >> desc_t::height_shift) &
-                                            desc_t::height_mask);
-        return h > p[i];
+        // Compare DECODED level counts; the raw height field is overloaded and
+        // decreases as a partitioned vertex grows (see molt_profile_levels).
+        int const lv = molt_profile_levels(d[i]);
+        return (lv < 0 ? 0 : lv) > static_cast<int>(p[i]);
       });
     // Of those, the ones that were inline before and are not now: the
     // inline-to-leaf promotion, which is a different cost from a leaf
@@ -180,8 +212,8 @@ Snapshot take(raft::handle_t const& handle,
                      thrust::make_counting_iterator<size_t>(0),
                      thrust::make_counting_iterator<size_t>(n),
                      [d, p, pi] __device__(size_t i) {
-                       p[i]  = static_cast<uint8_t>((d[i].locator >> desc_t::height_shift) &
-                                                    desc_t::height_mask);
+                       int const lv = molt_profile_levels(d[i]);
+                       p[i]  = static_cast<uint8_t>(lv < 0 ? 0 : lv);
                        pi[i] = (d[i].degree & desc_t::inline_bit) != 0 ? 1u : 0u;
                      });
   }
@@ -222,10 +254,11 @@ inline void emit(char const* graph_label, double pct, int w, Snapshot const& s)
   for (size_t c = 0; c < s.units.size(); ++c) {
     std::printf(" units_c%zu=%llu", c, static_cast<unsigned long long>(s.units[c]));
   }
-  // and the height histogram itself, which is the point of computing it
-  for (int h = 0; h < max_height; ++h) {
-    if (s.height_hist[h]) {
-      std::printf(" h%d=%lld", h, static_cast<long long>(s.height_hist[h]));
+  // and the level histogram itself, which is the point of computing it
+  // (lv<N> = decoded level count, not the raw overloaded height field)
+  for (int lv = 0; lv < max_height; ++lv) {
+    if (s.height_hist[lv]) {
+      std::printf(" lv%d=%lld", lv, static_cast<long long>(s.height_hist[lv]));
     }
   }
   std::printf("\n");

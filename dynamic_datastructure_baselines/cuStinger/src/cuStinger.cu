@@ -217,6 +217,18 @@ __global__ void deviceCopyMultipleAdjacencies(cuStinger* custing, cuStinger::cus
 				dED->t2[e] = olddED->t1[e];	
 			}
 		}
+		// NOTE 2026-10-05 (IPDPS, MAIN ALGORITHM CHANGED): the new block's slots
+		// past the copied edges were left as whatever the pooled memory held,
+		// often stale edge ids. The insert sweeps read slots another block has
+		// claimed but not yet written, so a stale id equal to the edge being
+		// inserted made it look present or duplicated and it was dropped
+		// (29 arrivals lost over 50 slides at R-MAT s18). Every slot past used
+		// now holds DELETION_MARKER, as devMakeGPUStinger leaves it at build.
+		// ORIGINAL: no loop here.
+		length_t newMax = custing->dVD->getMax()[v];
+		for(length_t e=olddVD->getUsed()[v]+threadIdx.x; e<newMax; e+=blockDim.x){
+			dED->dst[e] = DELETION_MARKER;
+		}
 	}
 }
 

@@ -264,7 +264,7 @@ run_group() {
 }
 
 if [ -n "${ONLY}" ]; then
-  _d=0
+  _d="${DEVICE:-0}"
   for _b in ${ONLY}; do
     if [ -z "${GPU[${_b}]+x}" ]; then
       echo "unknown baseline in --only: ${_b}" >&2

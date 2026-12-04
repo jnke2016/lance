@@ -103,7 +103,9 @@ def fig_lance_scan():
     curl_bot, curl_top = 1.02, 1.58
 
     line(ax, [(x_v, y_branch), (x_v, 1.88)], c=v_c)
-    txt(ax, x_v, 1.74, "0x4F0", fs=14, c=v_c)
+    txt(ax, x_v - 0.09, 1.74, "idx 1", fs=14, ha="right", c=v_c)
+    txt(ax, x_v, 1.74, "|", fs=14, ha="center", c=v_c)
+    txt(ax, x_v + 0.09, 1.74, "2 bkts", fs=14, ha="left", c=v_c)
     curl(ax, (x_v, curl_top), (x_v, curl_bot), waves=2, c=v_c)
     txt(ax, x_v - 0.28, 0.5 * (curl_top + curl_bot), "T0", fs=14, ha="right", c=v_c)
     x0, tot = leaf_row(ax, x_v, box_y, ("b0", "b1"), ec=v_c)
@@ -114,10 +116,11 @@ def fig_lance_scan():
     x_grow = x_w - w_grow / 2
     grow_top = y_grow + h_grow
     addr_y = grow_top + 0.18
-    line(ax, [(x_w, y_branch), (x_w, addr_y + 0.22)], c=w_c)
-    txt(ax, x_w, addr_y, "0xC00", fs=14, c=w_c)
+    line(ax, [(x_w, y_branch), (x_w, grow_top)], c=w_c)
     B.rect(ax, x_grow, y_grow, w_grow, h_grow, "white", ec=w_c, lw=1.4)
-    txt(ax, x_w, y_grow + 0.66, "growth", fs=15, c=w_c)
+    txt(ax, x_w - 0.09, y_grow + 0.66, "table", fs=15, ha="right", c=w_c)
+    txt(ax, x_w, y_grow + 0.66, "|", fs=15, ha="center", c=w_c)
+    txt(ax, x_w + 0.09, y_grow + 0.66, "3 bkts", fs=15, ha="left", c=w_c)
     line(
         ax, [(x_grow, y_grow + 0.44), (x_grow + w_grow, y_grow + 0.44)],
         c=w_c,
@@ -126,8 +129,12 @@ def fig_lance_scan():
     c0 = x_grow + cw / 2
     c1 = x_grow + cw + cw / 2
     line(ax, [(x_w, y_grow), (x_w, y_grow + 0.44)], c=w_c)
-    txt(ax, c0, y_grow + 0.22, "0x800", fs=15, c=w_c)
-    txt(ax, c1, y_grow + 0.22, "0x910", fs=15, c=w_c)
+    txt(ax, c0 - 0.10, y_grow + 0.22, "idx 3", fs=13, ha="right", c=w_c)
+    txt(ax, c0, y_grow + 0.22, "|", fs=13, ha="center", c=w_c)
+    txt(ax, c0 + 0.10, y_grow + 0.22, "2 bkts", fs=13, ha="left", c=w_c)
+    txt(ax, c1 - 0.10, y_grow + 0.22, "idx 5", fs=13, ha="right", c=w_c)
+    txt(ax, c1, y_grow + 0.22, "|", fs=13, ha="center", c=w_c)
+    txt(ax, c1 + 0.10, y_grow + 0.22, "1 bkt", fs=13, ha="left", c=w_c)
 
     line(ax, [(c0, y_grow), (c0, 1.86)], c=w_c)
     line(ax, [(c1, y_grow), (c1, 1.86)], c=w_c)

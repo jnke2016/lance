@@ -1044,16 +1044,51 @@ inline constexpr uint32_t molt_level_codes = 11;
 inline constexpr uint32_t molt_max_inline_levels = molt_level_codes - 1;  // 10 (deep levels on)
 inline constexpr uint32_t molt_levels_elsewhere  = molt_level_codes;      // 11, the sentinel code
 
-// The hard ceiling once deep levels are allowed, and it is 16 rather than the side
-// store's 255 because the overflow word's LEVEL SET is one uint16_t bit per level
-// (molt_probe.cuh) and molt_level_buckets doubles capacity per level, so a sixteenth
-// level would take 2^15x the degree. A graph without deep levels is still bounded by
-// molt_level_codes; the publish cap picks the right one at runtime.
-inline constexpr uint32_t molt_max_levels = 16;
+// ======================= BEGIN g<2 slow-growth ablation ======================
+// NON-PAPER, easy to identify and remove. Flip to `true` ONLY for the growth-
+// factor ablation at g<2. A slower-than-doubling level growth reaches a hub's
+// capacity in MORE than 16 levels, so the overflow word's per-level bitmap
+// (molt_probe.cuh) must widen and the level ceiling with it:
+//   molt_slow_growth_ablation     -> uint32_t word, 32-level cap  (g=1.5)
+//   molt_slow_growth_ablation_64  -> uint64_t word, 64-level cap  (g=1, whose
+//                                    constant-size levels need >32 to hold a hub)
+// _64 takes precedence when both are set. Every default build (g>=2, the paper)
+// leaves BOTH `false`: uint16_t word, 16-level cap, byte-for-byte unchanged. To
+// revert this feature entirely: delete this block, the molt_level_mask_t alias,
+// the `if constexpr` branches in molt_overflow_mark, and restore uint16_t at
+// each molt_overflow_word_t use.
+inline constexpr bool molt_slow_growth_ablation    = false;
+inline constexpr bool molt_slow_growth_ablation_64 = true;
+using molt_overflow_word_t =
+  std::conditional_t<molt_slow_growth_ablation_64, uint64_t,
+    std::conditional_t<molt_slow_growth_ablation, uint32_t, uint16_t>>;
+// ======================== END g<2 slow-growth ablation =======================
 
-static_assert(molt_max_levels <= 16,
-              "the overflow word's level set is one uint16_t bit per level (molt_probe.cuh), "
-              "so the level cap cannot exceed 16");
+// The hard ceiling once deep levels are allowed, and it is 16 rather than the side
+// store's 255 because the overflow word's LEVEL SET is one molt_overflow_word_t bit
+// per level (molt_probe.cuh) and molt_level_buckets doubles capacity per level, so a
+// sixteenth level would take 2^15x the degree. A graph without deep levels is still
+// bounded by molt_level_codes; the publish cap picks the right one at runtime. The
+// slow-growth ablation above widens both the word and this cap together.
+inline constexpr uint32_t molt_max_levels =
+  molt_slow_growth_ablation_64 ? 64u : (molt_slow_growth_ablation ? 32u : 16u);
+
+static_assert(molt_max_levels <= 8 * sizeof(molt_overflow_word_t),
+              "the overflow word's level set is one bit per level (molt_probe.cuh), "
+              "so the level cap cannot exceed the word's bit width");
+
+// The width the level-set bitmap is carried in by readers and the upper-level
+// walk (molt_probe.cuh). It is 32 bits for the default and 32-bit-word paths and
+// only widens to 64 under the g=1 ablation, so the default build is unchanged.
+using molt_level_mask_t = std::conditional_t<molt_slow_growth_ablation_64, uint64_t, uint32_t>;
+
+// The molt_max_levels low bits, all set: the level-set mask (molt_probe.cuh).
+// When molt_max_levels equals the mask width, `1 << width` is UB, so the all-ones
+// value is taken directly; otherwise the shift is done in 64 bits and narrowed.
+inline constexpr molt_level_mask_t molt_level_set_mask =
+  (molt_max_levels >= 8u * sizeof(molt_level_mask_t))
+    ? static_cast<molt_level_mask_t>(~molt_level_mask_t{0})
+    : static_cast<molt_level_mask_t>((uint64_t{1} << molt_max_levels) - uint64_t{1});
 static_assert(molt_levels_elsewhere == molt_level_codes && molt_max_inline_levels < molt_level_codes,
               "the sentinel must be the top height code and inline levels must stop below it");
 
@@ -1630,7 +1665,12 @@ __host__ __device__ inline uint64_t molt_partition_admits(molt_growth_view_t con
  */
 __host__ __device__ constexpr uint64_t molt_level_slack(bool iceberg)
 {
-  return iceberg ? 1u : 2u;
+  // Slack 1 for BOTH placement schemes: every first level is sized to its
+  // overflow (demand), then grows geometrically (2 x prev) afterward. This
+  // holds provisioning equal across iceberg off/on so the only difference
+  // measured is molt_next_bucket (cascade vs two-choice), not the load factor.
+  (void)iceberg;
+  return 1u;
 }
 
 template <typename vertex_t, typename edge_t>
@@ -1639,7 +1679,7 @@ __host__ __device__ constexpr molt_unit_t molt_level_buckets(uint64_t demand,
                                                             bool iceberg)
 {
   auto const need  = molt_partition_buckets<vertex_t, edge_t>(demand * molt_level_slack(iceberg));
-  auto const floor = static_cast<molt_unit_t>(2) * prev_buckets;
+  auto const floor = static_cast<molt_unit_t>(1) * prev_buckets;
   return (need > floor) ? need : floor;
 }
 
@@ -1727,13 +1767,13 @@ __host__ __device__ __forceinline__ uint64_t molt_overflow_home_index(molt_unit_
  * store; see molt_overflow_mark.
  */
 struct molt_overflow_view_t {
-  uint16_t* words{};
+  molt_overflow_word_t* words{};
   uint64_t n{};
 
   __host__ __device__ bool present() const { return words != nullptr; }
   __host__ __device__ bool covers(uint64_t i) const { return (words != nullptr) && (i < n); }
 
-  __host__ __device__ uint16_t at(uint64_t i) const { return words[i]; }
+  __host__ __device__ molt_overflow_word_t at(uint64_t i) const { return words[i]; }
 };
 
 /**
@@ -1751,6 +1791,28 @@ __device__ __forceinline__ void molt_overflow_mark(molt_overflow_view_t const& o
                                                    uint32_t bit)
 {
   if (!ov.covers(i)) { return; }
+  // ---- BEGIN g<2 slow-growth ablation: wide word, one direct atomicOr ----
+  // A uint64 word (g=1) is its own 64-bit cell, so the atomic lands on words[i]
+  // directly and `bit` can reach 63, via the native 64-bit atomicOr. Discarded
+  // at compile time unless the 64-level path is built.
+  if constexpr (molt_slow_growth_ablation_64) {
+    auto const want = static_cast<molt_overflow_word_t>(molt_overflow_word_t{1} << bit);
+    if ((ov.words[i] & want) != molt_overflow_word_t{0}) { return; }
+    atomicOr(reinterpret_cast<unsigned long long*>(ov.words + i),
+             static_cast<unsigned long long>(want));
+    return;
+  }
+  // A 32-bit word (g=1.5) is its own cell too, so there is no two-per-cell
+  // packing: the atomic lands on words[i] directly and `bit` can reach 31.
+  // Discarded at compile time in every default (g>=2) build; the packed path
+  // below runs then.
+  if constexpr (molt_slow_growth_ablation) {
+    auto const want = static_cast<molt_overflow_word_t>(molt_overflow_word_t{1} << bit);
+    if ((ov.words[i] & want) != 0u) { return; }
+    atomicOr(reinterpret_cast<unsigned int*>(ov.words + i), static_cast<unsigned int>(want));
+    return;
+  }
+  // ---- END g<2 slow-growth ablation; default (g>=2) packed path follows ----
   auto const want = static_cast<uint16_t>(uint16_t{1} << bit);
   if ((ov.words[i] & want) != 0u) { return; }
   atomicOr(reinterpret_cast<unsigned int*>(ov.words + (i & ~uint64_t{1})),
@@ -2691,11 +2753,11 @@ class molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu, std::enable_if
   molt_overflow_view_t overflow_view() const
   {
     return molt_overflow_view_t{
-      ov_words_.size() == 0 ? nullptr : const_cast<uint16_t*>(ov_words_.data()),
+      ov_words_.size() == 0 ? nullptr : const_cast<molt_overflow_word_t*>(ov_words_.data()),
       ov_words_.size()};
   }
 
-  rmm::device_uvector<uint16_t>& overflow_words() { return ov_words_; }
+  rmm::device_uvector<molt_overflow_word_t>& overflow_words() { return ov_words_; }
 
   /// Are the directory's tag blocks Morton-compressed? See
   /// molt_device_view_t::morton for why this one is not a hint.
@@ -2812,7 +2874,7 @@ class molt_graph_t<vertex_t, edge_t, store_transposed, multi_gpu, std::enable_if
   rmm::device_uvector<molt_descriptor_t> descriptors_;
   molt_pool_t<vertex_t, edge_t> pool_;
   rmm::device_uvector<molt_level_t> growth_rows_;
-  rmm::device_uvector<uint16_t> ov_words_;
+  rmm::device_uvector<molt_overflow_word_t> ov_words_;
   rmm::device_uvector<uint8_t> deep_levels_;
   bool inline_low_degree_{false};
   bool has_partitioned_{false};

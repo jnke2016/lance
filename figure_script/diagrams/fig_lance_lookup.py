@@ -77,7 +77,9 @@ def fig_lance_lookup():
     t_y = 0.5 * (curl_top + curl_bot)
 
     S.line(ax, [(x_v, y_branch), (x_v, 1.98)], c=v_c)
-    S.txt(ax, x_v, 1.84, "0x4F0", fs=14, c=v_c)
+    S.txt(ax, x_v - 0.09, 1.84, "idx 1", fs=14, ha="right", c=v_c)
+    S.txt(ax, x_v, 1.84, "|", fs=14, ha="center", c=v_c)
+    S.txt(ax, x_v + 0.09, 1.84, "2 bkts", fs=14, ha="left", c=v_c)
     S.txt(ax, x_v + 0.42, t_y + 0.22, "hash(key)", fs=12, ha="left", c=v_c)
     S.curl(ax, (x_v, curl_top), (x_v, curl_bot), waves=2, c=v_c)
     S.txt(ax, x_v - 0.28, t_y, "T0", fs=14, ha="right", c=v_c)
@@ -92,10 +94,11 @@ def fig_lance_lookup():
     x_grow = x_w - w_grow / 2
     grow_top = y_grow + h_grow
     addr_y = grow_top + 0.18
-    S.line(ax, [(x_w, y_branch), (x_w, addr_y + 0.22)], c=w_c)
-    S.txt(ax, x_w, addr_y, "0xC00", fs=14, c=w_c)
+    S.line(ax, [(x_w, y_branch), (x_w, grow_top)], c=w_c)
     B.rect(ax, x_grow, y_grow, w_grow, h_grow, "white", ec=w_c, lw=1.4)
-    S.txt(ax, x_w, y_grow + 0.66, "growth", fs=15, c=w_c)
+    S.txt(ax, x_w - 0.09, y_grow + 0.66, "table", fs=15, ha="right", c=w_c)
+    S.txt(ax, x_w, y_grow + 0.66, "|", fs=15, ha="center", c=w_c)
+    S.txt(ax, x_w + 0.09, y_grow + 0.66, "3 bkts", fs=15, ha="left", c=w_c)
     S.line(
         ax, [(x_grow, y_grow + 0.44), (x_grow + w_grow, y_grow + 0.44)],
         c=w_c,
@@ -104,8 +107,12 @@ def fig_lance_lookup():
     c0 = x_grow + cw / 2
     c1 = x_grow + cw + cw / 2
     S.line(ax, [(x_w, y_grow), (x_w, y_grow + 0.44)], c=w_c)
-    S.txt(ax, c0, y_grow + 0.22, "0x800", fs=15, c=w_c)
-    S.txt(ax, c1, y_grow + 0.22, "0x910", fs=15, c=w_c)
+    S.txt(ax, c0 - 0.10, y_grow + 0.22, "idx 3", fs=13, ha="right", c=w_c)
+    S.txt(ax, c0, y_grow + 0.22, "|", fs=13, ha="center", c=w_c)
+    S.txt(ax, c0 + 0.10, y_grow + 0.22, "2 bkts", fs=13, ha="left", c=w_c)
+    S.txt(ax, c1 - 0.10, y_grow + 0.22, "idx 5", fs=13, ha="right", c=w_c)
+    S.txt(ax, c1, y_grow + 0.22, "|", fs=13, ha="center", c=w_c)
+    S.txt(ax, c1 + 0.10, y_grow + 0.22, "1 bkt", fs=13, ha="left", c=w_c)
 
     S.line(ax, [(c0, y_grow), (c0, 1.96)], c=w_c)
     S.line(ax, [(c1, y_grow), (c1, 1.96)], c=w_c)

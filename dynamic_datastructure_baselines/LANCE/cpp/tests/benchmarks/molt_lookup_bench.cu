@@ -25,8 +25,18 @@
  * here, because create_molt_graph_from_edgelist defaults three of them off.
  */
 
+// ===================== BEGIN probe-count profiling toggle ====================
+// NON-PAPER, throwaway. Define MOLT_PROBE_COUNT (here or via -D) to turn the
+// thread probe's per-bucket / per-level tallies on and dump a PROBECOUNT line at
+// the end; see molt_count in molt_probe.cuh. TIMING IS MEANINGLESS when on (every
+// bucket read becomes a global atomic), so a count build is run separately from a
+// timing build. Leave commented for every normal build. Remove this block + the
+// PROBECOUNT dump below to revert.
+// #define MOLT_PROBE_COUNT 1
+// ====================== END probe-count profiling toggle =====================
 #include "benchmarks/bench_args.h"
 #include "benchmarks/lookup_report.h"
+#include "benchmarks/molt_profile.h"
 #include "benchmarks/scan_stages.h"
 #include "structure/detail/molt_delete.cuh"
 #include "structure/detail/molt_probe.cuh"
@@ -97,7 +107,20 @@ int main(int argc, char** argv)
   std::unique_ptr<pool_mr_t> pool_mr;
   std::unique_ptr<stats_mr_t> stats_mr;
   if (args.rmm_pool) {
-    pool_mr  = std::make_unique<pool_mr_t>(&cuda_mr, size_t{1} << 30);
+    // MAXPOOL: pre-grab one large contiguous arena up front rather than letting the
+    // pool grow in geometric chunks. At high scale a single big request (the batch
+    // and structure) can fail to FRAGMENTATION on a device that still holds the free
+    // bytes, which is what the 22.8 GiB failure on an otherwise-empty 95 GiB card was.
+    // The base R-MAT source was allocated before this on the default resource, so the
+    // pool takes a share of what is free NOW; the statistics adaptor still counts only
+    // the bytes actually sub-allocated, so the memory columns stay honest.
+    // ORIGINAL: pool_mr_t(&cuda_mr, size_t{1} << 30) — 1 GiB initial, grow on demand.
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    // the pool requires the initial size to be a multiple of 256 bytes, so round down.
+    size_t pool_sz = static_cast<size_t>(static_cast<double>(free_b) * 0.90);
+    pool_sz &= ~static_cast<size_t>(255);
+    pool_mr  = std::make_unique<pool_mr_t>(&cuda_mr, pool_sz, pool_sz);
     stats_mr = std::make_unique<stats_mr_t>(pool_mr.get());
     rmm::mr::set_current_device_resource_ref(*stats_mr);
   }
@@ -230,6 +253,14 @@ int main(int argc, char** argv)
   if (want_mode("level")) {
     modes.push_back({"MOLT_level", cugraph::detail::molt_lookup_mode_t::level_per_thread});
   }
+  if (want_mode("truelevel_uncap")) {
+    modes.push_back(
+      {"MOLT_truelevel_uncap", cugraph::detail::molt_lookup_mode_t::true_level_uncapped});
+  }
+  if (want_mode("truelevel_cap")) {
+    modes.push_back(
+      {"MOLT_truelevel_cap", cugraph::detail::molt_lookup_mode_t::true_level_capped});
+  }
 
   int64_t cum = 0;
   // EXPIRATIONS SO FAR, from the plan rather than from each structure's own
@@ -342,6 +373,72 @@ int main(int argc, char** argv)
       lookup::emit(row, graph_src::window_stats(source, sl.w));
     }
   }
+
+  // STRUCTURAL PROFILE of the final (last-window) graph, gated on --profile and
+  // outside every timer. Reports the level histogram so the row-slot ablation
+  // can see how deep the slide protocol drives the structure. prev_* are empty,
+  // so escalations read -1 (no baseline); every other field is a snapshot.
+  if (args.profile) {
+    rmm::device_uvector<uint8_t> ph(0, handle.get_stream());
+    rmm::device_uvector<uint8_t> pi(0, handle.get_stream());
+    molt_profile::emit(name,
+                       pcts.empty() ? 0.0 : pcts.back(),
+                       static_cast<int>(slices.size()) - 1,
+                       molt_profile::take(handle, graph, ph, pi));
+  }
+
+#ifdef MOLT_PROBE_COUNT
+  // Dump the thread-path tallies accumulated over every lookup pass. Reported as
+  // per-query averages (robust to pass count) plus the bucket-outcome split;
+  // full_frac is the fraction of bucket reads that hit a FULL bucket and had to
+  // keep walking -- the locality signal that separates the cheap common case
+  // from the expensive continuation.
+  {
+    using cugraph::detail::molt_count::level_cap;
+    using cugraph::detail::molt_count::walk_cap;
+    unsigned long long h_level[level_cap + 1]      = {};
+    unsigned long long h_bucket[3]                 = {};
+    unsigned long long h_query[2]                  = {};
+    unsigned long long h_walk[2][walk_cap + 1]     = {};
+    cudaMemcpyFromSymbol(h_level, cugraph::detail::molt_count::level, sizeof(h_level));
+    cudaMemcpyFromSymbol(h_bucket, cugraph::detail::molt_count::bucket, sizeof(h_bucket));
+    cudaMemcpyFromSymbol(h_query, cugraph::detail::molt_count::query, sizeof(h_query));
+    cudaMemcpyFromSymbol(h_walk, cugraph::detail::molt_count::walk, sizeof(h_walk));
+    unsigned long long const q       = h_query[0] + h_query[1];
+    unsigned long long const buckets = h_bucket[0] + h_bucket[1] + h_bucket[2];
+    unsigned long long levels        = 0;
+    for (int i = 0; i <= static_cast<int>(level_cap); ++i) { levels += h_level[i]; }
+    double const denom = q ? static_cast<double>(q) : 1.0;
+    std::printf("PROBECOUNT graph=\"%s\" draw=%s probe_queries=%llu buckets_per_q=%.4f "
+                "levels_per_q=%.4f full=%llu miss_stop=%llu hit=%llu full_frac=%.4f\n",
+                name, args.lookup_draw, q,
+                static_cast<double>(buckets) / denom,
+                static_cast<double>(levels) / denom,
+                h_bucket[0], h_bucket[1], h_bucket[2],
+                buckets ? static_cast<double>(h_bucket[0]) / static_cast<double>(buckets) : 0.0);
+    // Per-LEVEL bucket-walk length: how many buckets one level's walk reads before
+    // it hits or stops (hit+miss combined), saturating at walk_cap. This is the
+    // per-level-thread work, whose tail is the straggler that sets level-mode
+    // latency. Reports the histogram and the mean/tail.
+    unsigned long long walks = 0, walk_sum = 0, walk_tail = 0;
+    for (int n = 0; n <= static_cast<int>(walk_cap); ++n) {
+      auto const c = h_walk[0][n] + h_walk[1][n];
+      walks += c;
+      walk_sum += static_cast<unsigned long long>(n) * c;
+      if (n >= 3) { walk_tail += c; }
+    }
+    std::printf("WALKDIST graph=\"%s\" draw=%s level_walks=%llu mean_walk=%.4f tail3plus_frac=%.4f "
+                "w1=%llu w2=%llu w3=%llu w4=%llu w5=%llu w6=%llu w7=%llu w8plus=%llu\n",
+                name, args.lookup_draw, walks,
+                walks ? static_cast<double>(walk_sum) / static_cast<double>(walks) : 0.0,
+                walks ? static_cast<double>(walk_tail) / static_cast<double>(walks) : 0.0,
+                h_walk[0][1] + h_walk[1][1], h_walk[0][2] + h_walk[1][2],
+                h_walk[0][3] + h_walk[1][3], h_walk[0][4] + h_walk[1][4],
+                h_walk[0][5] + h_walk[1][5], h_walk[0][6] + h_walk[1][6],
+                h_walk[0][7] + h_walk[1][7], h_walk[0][8] + h_walk[1][8]);
+    std::fflush(stdout);
+  }
+#endif
 
   graph_src::destroy(source);
   return 0;

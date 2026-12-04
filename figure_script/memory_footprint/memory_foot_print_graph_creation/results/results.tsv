@@ -118,3 +118,27 @@ sweep_20260929_035250.log	Gunrock	rmat s22 ef16	4194304	64151890	177.141	489.440
 sweep_20260929_035250.log	Gunrock	rmat s22 ef16	4194304	64151890	202.034	489.440	2842.639	3070.000	8.000	46.464	50.180	dynamic; weighted only; load_factor=0.40; shared 1 GiB slab pool
 sweep_20260929_035250.log	GPMA	rmat s22 ef16	4194304	64151890	74.793	1058.880	2064.000	2066.000	17.308	33.737	33.769	dynamic
 sweep_20260929_035250.log	LPMA	rmat s22 ef16	4194304	64151890	335.834	618.620	1184.000	4526.000	10.111	19.353	73.978	dynamic; fixed scratch MAX_UPDATE_WIDTH=134217728
+sweep_MOLT_20261118_142056.log	cuGraphCSR	rmat s22 ef16	4194304	64151890	35.601	260.720	260.720	280.000	4.262	4.262	4.577	static
+sweep_MOLT_20261118_142056.log	MOLT	rmat s22 ef16	4194304	64151890	83.992	363.222	368.000	386.000	5.937	6.015	6.309	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	rmat s23 ef16	8388608	129335103	55.915	525.374	525.374	560.000	4.259	4.259	4.540	static
+sweep_MOLT_20261118_142056.log	MOLT	rmat s23 ef16	8388608	129335103	220.424	730.334	734.000	768.000	5.921	5.951	6.227	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	rmat s24 ef16	16777216	260380100	105.116	1057.271	1057.271	1124.000	4.258	4.258	4.526	static
+sweep_MOLT_20261118_142056.log	MOLT	rmat s24 ef16	16777216	260380100	354.405	1464.212	1468.000	1534.000	5.897	5.912	6.178	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	rmat s25 ef16	33554432	523607868	296.919	2125.406	2125.406	2256.000	4.256	4.256	4.518	static
+sweep_MOLT_20261118_142056.log	MOLT	rmat s25 ef16	33554432	523607868	931.839	2929.060	2934.000	3064.000	5.866	5.876	6.136	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	rmat s26 ef16	67108864	1051922926	478.843	4268.768	4268.768	4528.000	4.255	4.255	4.514	static
+sweep_MOLT_20261118_142056.log	MOLT	rmat s26 ef16	67108864	1051922926	2656.503	5870.867	5876.000	6134.000	5.852	5.857	6.114	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	rmat s27 ef16	134217728	2111641448	1170.320	8567.273	8567.273	9082.000	4.254	4.254	4.510	static
+sweep_MOLT_20261118_142056.log	MOLT	rmat s27 ef16	134217728	2111641448	3034.659	11729.066	11732.000	12246.000	5.824	5.826	6.081	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	europe_osm.mtx [mtx-symmetric]	50912018	108109320	83.703	606.618	606.618	806.000	5.884	5.884	7.818	static
+sweep_MOLT_20261118_142056.log	MOLT	europe_osm.mtx [mtx-symmetric]	50912018	108109320	290.027	888.935	892.856	1092.000	8.622	8.660	10.592	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	roadNet-CA.mtx [mtx-symmetric]	1965206	5533214	36.564	28.604	28.604	38.000	5.421	5.421	7.201	static
+sweep_MOLT_20261118_142056.log	MOLT	roadNet-CA.mtx [mtx-symmetric]	1965206	5533214	45.266	52.163	55.987	66.000	9.885	10.610	12.507	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	roadNet-TX.mtx [mtx-symmetric]	1379917	3843320	15.000	19.925	19.925	28.000	5.436	5.436	7.639	static
+sweep_MOLT_20261118_142056.log	MOLT	roadNet-TX.mtx [mtx-symmetric]	1379917	3843320	15.519	36.616	41.056	50.000	9.990	11.201	13.642	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	soc-twitter-2010.csv [edgelist]	21297772	530051090	260.260	2103.229	2103.229	2186.000	4.161	4.161	4.324	static
+sweep_MOLT_20261118_142056.log	MOLT	soc-twitter-2010.csv [edgelist]	21297772	530051090	570.900	2734.529	2738.978	2824.000	5.410	5.418	5.587	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	web-Google.mtx [mtx-symmetric]	875713	8644102	143.211	36.315	36.315	42.000	4.405	4.405	5.095	static
+sweep_MOLT_20261118_142056.log	MOLT	web-Google.mtx [mtx-symmetric]	875713	8644102	26.459	56.324	61.362	68.000	6.832	7.444	8.249	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0
+sweep_MOLT_20261118_142056.log	cuGraphCSR	wiki-Talk_edges_symmetric.csv [edgelist]	2394385	9319130	16.267	44.684	44.684	56.000	5.028	5.028	6.301	static
+sweep_MOLT_20261118_142056.log	MOLT	wiki-Talk_edges_symmetric.csv [edgelist]	2394385	9319130	18.767	68.447	72.535	86.000	7.702	8.162	9.677	dynamic; inline=1 partition=1 iceberg=1 sector=1 rmm_pool=0

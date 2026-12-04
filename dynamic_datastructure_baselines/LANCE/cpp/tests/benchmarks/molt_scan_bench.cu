@@ -21,6 +21,7 @@
 #include "benchmarks/scan_report.h"
 #include "benchmarks/scan_sample.h"
 #include "benchmarks/scan_stages.h"
+#include "benchmarks/molt_profile.h"
 #include "structure/detail/molt_prims.cuh"
 #include "structure/detail/molt_probe.cuh"
 #include "utilities/graph_source.h"
@@ -344,6 +345,11 @@ int main(int argc, char** argv)
                       given.begin(), pack_t{});
   }
 
+  // Structural profile buffers, used only under --profile; carried across
+  // windows so escalations can be counted. See molt_profile.h.
+  rmm::device_uvector<uint8_t> prev_height(0, handle.get_stream());
+  rmm::device_uvector<uint8_t> prev_inline(0, handle.get_stream());
+
   int64_t cum = 0;
   for (auto const& sl : slices) {
     auto const win   = graph_src::stream_window(source, sl.w);
@@ -385,6 +391,10 @@ int main(int argc, char** argv)
         got_keys, degs.sum_over(d_smp, k),
         mark() - before_build, -1, note, s_walk,
         args.scan_ratio, k});
+      if (args.profile) {
+        molt_profile::emit(name, sl.pct, sl.w,
+                           molt_profile::take(handle, graph, prev_height, prev_inline));
+      }
       continue;
     }
 
@@ -433,6 +443,10 @@ int main(int argc, char** argv)
       index_ms, scan_ms,
       scanned, base.num_edges + cum,
       mark() - before_build, verified, note, walk_ms});
+    if (args.profile) {
+      molt_profile::emit(name, sl.pct, sl.w,
+                         molt_profile::take(handle, graph, prev_height, prev_inline));
+    }
   }
 
   graph_src::destroy(source);

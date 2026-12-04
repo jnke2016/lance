@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""LANCE insert figure. Trimmed: u, v, and w through +20.
+"""LANCE insert figure. u, v (single row), and w through +20.
 
-Drops w's second row (the L2 geometric doubling). Labels use bkt.
+v grows 32 B -> 64 B -> 128 B in a single row. Labels use idx.
 Writes lance_insert.pdf and lance_insert.png.
 
   docker exec lucid_burnell bash -lc '
@@ -104,13 +104,13 @@ def growth_stack(ax, x, y, nbs, addrs, hl=()):
     """
     gw = B.ADDR_W
     sh = B.VAL_H
-    body_h = 4 * sh
+    body_h = 2 * sh
     tot = B.GROW_HDR + body_h
     B.cell(
         ax, x, y + body_h, gw, B.GROW_HDR,
-        "growth (32 B)", fc=B.HEAD, fw="bold",
+        "table (32 B)", fc=B.HEAD, fw="bold",
     )
-    l0_y, l1_y, l2_y, cont_y = y + 3 * sh, y + 2 * sh, y + sh, y
+    l0_y, l1_y = y + sh, y
     pack_root(
         ax, x, l0_y, gw, sh, addrs[0], nbs[0],
         B.HL if 0 in hl else "white",
@@ -119,12 +119,9 @@ def growth_stack(ax, x, y, nbs, addrs, hl=()):
         ax, x, l1_y, gw, sh, addrs[1], nbs[1],
         B.HL if 1 in hl else "white",
     )
-    B.rect(ax, x, l2_y, gw, sh, "white")
-    B.rect(ax, x, cont_y, gw, sh, "white")
     B.rect(ax, x, y, gw, tot, "none", lw=0.9, z=8)
     centers = (l0_y + sh / 2, l1_y + sh / 2)
-    unused = (l2_y + sh / 2, cont_y + sh / 2)
-    return gw, tot, centers, unused
+    return gw, tot, centers
 
 
 def dest_hashed(ax, x, cy, occ, labs, names, fulls):
@@ -152,21 +149,20 @@ def fig_lance_insert():
     row_h = B.VAL_H + B.HDR_H
     w32 = 1.70
     v_dw = (w32, w32 * log2(64) / log2(32), w32 * log2(128) / log2(32))
+    w16 = w32 * log2(16) / log2(32)
     B.BW = v_dw[2]
     pair_w = B.TAG_W + 2 * B.BW + B.B_GAP
     one_w = B.TAG_W + B.BW
     hash_w = 2 * B.BW + B.B_GAP
-    stage_gap = 0.72
     vtx_gap = 0.44
     grow_pad = 0.18
     B.GROW_HDR = B.HDR_H
-    n_body = 4
+    n_body = 2
     slot_h = B.VAL_H
     grow_tot = B.GROW_HDR + n_body * slot_h
     w1_grow_y = grow_pad
     w1_y = w1_grow_y + grow_tot - row_h
-    v2_y = w1_y + row_h + vtx_gap
-    v0_y = v2_y + row_h + stage_gap
+    v0_y = w1_y + row_h + vtx_gap
     u_y = v0_y + row_h + vtx_gap
     y_banner = u_y + row_h + 0.14 + B.HDR_H
     FH = y_banner + B.HDR_H + 0.12
@@ -178,21 +174,17 @@ def fig_lance_insert():
     x2_v = x1_v + B.DESC_W + dst_gap + v_dw[1] + plus_w
     w_plus = plus_w + 0.22
     x1_w1 = x0 + B.DESC_W + dst_gap + pair_w + w_plus
-    v_left_dst = x0 + B.DESC_W + dst_gap
-    x1_v2 = v_left_dst + v_dw[2] + plus_w
     x_grow = x1_w1 + B.DESC_W + dst_gap
     grow_w = B.ADDR_W
     fw = B.PAD + max(
-        u_leaf + v_dw[0],
+        u_leaf + w16,
         x2_v + B.DESC_W + dst_gap + v_dw[2],
-        x1_v2 + B.DESC_W + dst_gap + hash_w,
         x_grow + grow_w + dst_gap + 0.16 + pair_w + 0.30,
     )
     fig, ax = B.new_axes(fw, FH)
     draw_header(ax, y_banner, hx=x0)
     ay_u = u_y + B.VAL_H / 2
     ay_v0 = v0_y + B.VAL_H / 2
-    ay_v2 = v2_y + B.VAL_H / 2
     ay_w1 = w1_y + B.VAL_H / 2
     bfs = B.FS
 
@@ -201,22 +193,19 @@ def fig_lance_insert():
     B.plus_right(ax, x0 + B.DESC_W, ux1, ay_u, "+1")
     draw_fields(
         ax, ux1, u_y, "3",
-        cls="32 B", levels="1", addr="0x1A0",
+        cls="16 B", levels="1", addr="idx 2",
         hl=("deg", "class", "levels", "root"),
     )
     B.h_arrow(ax, ux1 + B.DESC_W, u_leaf - 0.02, ay_u)
     B.bucket(
-        ax, u_leaf, u_y, v_dw[0], B.VAL_H, 3, "32 B", "3/8",
-        full=False, fs=bfs, nslot=8, show_slack=False,
+        ax, u_leaf, u_y, w16, B.VAL_H, 3, "16 B", "3/4",
+        full=False, fs=bfs, nslot=4, show_slack=False,
     )
 
-    B.draw_src(ax, v2_y, (v0_y + row_h) - v2_y, "v")
-    tx = B.SRC_X + B.SRC_W + tag_gap / 2
-    B.txt(ax, tx, v0_y + row_h / 2, "(1)", fs=B.FS, fw="bold")
-    B.txt(ax, tx, v2_y + row_h / 2, "(2)", fs=B.FS, fw="bold")
+    B.draw_src(ax, v0_y, row_h, "v")
     draw_fields(
         ax, x0, v0_y, "5",
-        cls="32 B", levels="1", addr="0x180",
+        cls="32 B", levels="1", addr="idx 0",
     )
     dx = x0 + B.DESC_W + dst_gap
     B.h_arrow(ax, x0 + B.DESC_W, dx - 0.02, ay_v0)
@@ -227,7 +216,7 @@ def fig_lance_insert():
     B.plus_right(ax, dx + v_dw[0], x1_v, ay_v0, "+4")
     draw_fields(
         ax, x1_v, v0_y, "9",
-        cls="64 B", levels="1", addr="0x2C0",
+        cls="64 B", levels="1", addr="idx 3",
         hl=("deg", "class", "root"),
     )
     dx = x1_v + B.DESC_W + dst_gap
@@ -239,7 +228,7 @@ def fig_lance_insert():
     B.plus_right(ax, dx + v_dw[1], x2_v, ay_v0, "+8")
     draw_fields(
         ax, x2_v, v0_y, "17",
-        cls="128 B", levels="1", addr="0x3E0",
+        cls="128 B", levels="1", addr="idx 5",
         hl=("deg", "class", "root"),
     )
     dx = x2_v + B.DESC_W + dst_gap
@@ -249,34 +238,10 @@ def fig_lance_insert():
         full=False, fs=bfs, nslot=32, show_slack=False,
     )
 
-    draw_fields(
-        ax, x0, v2_y, "17",
-        cls="128 B", levels="1", addr="0x3E0",
-    )
-    dx = x0 + B.DESC_W + dst_gap
-    B.h_arrow(ax, x0 + B.DESC_W, dx - 0.02, ay_v2)
-    B.bucket(
-        ax, dx, v2_y, v_dw[2], B.VAL_H, 17, "128 B", "17/32",
-        full=False, fs=bfs, nslot=32, show_slack=False,
-    )
-    B.plus_right(ax, dx + v_dw[2], x1_v2, ay_v2, "+16")
-    draw_fields(
-        ax, x1_v2, v2_y, "33",
-        cls="128 B", levels="1", addr="0x4F0",
-        nb0=2, hl=("deg", "root"),
-    )
-    dx = x1_v2 + B.DESC_W + dst_gap
-    B.h_arrow(ax, x1_v2 + B.DESC_W, dx - 0.02, ay_v2)
-    B.hashed_group(
-        ax, dx, v2_y, B.VAL_H,
-        (17, 16), ("17/32", "16/32"), ("b0", "b1"),
-        (False, False),
-    )
-
     B.draw_src(ax, w1_y, row_h, "w")
     draw_fields(
         ax, x0, w1_y, "50",
-        cls="128 B", levels="1", addr="0x800",
+        cls="128 B", levels="1", addr="idx 1",
         nb0=2,
     )
     dx = x0 + B.DESC_W + dst_gap
@@ -289,12 +254,12 @@ def fig_lance_insert():
     B.plus_right(ax, dx + pair_w + 0.16, x1_w1, ay_w1, "+20")
     draw_fields(
         ax, x1_w1, w1_y, "70",
-        cls="128 B", levels="2", addr="0xC00",
+        cls="128 B", levels="2", addr="tbl",
         nb0=3, hl=("deg", "levels", "root"),
     )
-    grow_w, _, cy, unused = growth_stack(
+    grow_w, _, cy = growth_stack(
         ax, x_grow, w1_grow_y,
-        (2, 1), ("0x800", "0x910"), hl=(0, 1),
+        (2, 1), ("idx 1", "idx 4"), hl=(0, 1),
     )
     B.h_arrow(ax, x1_w1 + B.DESC_W, x_grow - 0.02, ay_w1)
     bx = x_grow + grow_w + dst_gap + 0.16
@@ -317,9 +282,6 @@ def fig_lance_insert():
         ax, bx + B.BW + 0.34, cy[1],
         "L1", fs=B.FS, fw="bold", ha="left",
     )
-    lx = x_grow + grow_w + 0.16
-    B.txt(ax, lx, unused[0], "L2", fs=B.FS, fw="bold", ha="left")
-    B.txt(ax, lx, unused[1], "cont  0", fs=B.FS, fw="bold", ha="left")
     B.save(fig, ax, fw, FH, OUT / "lance_insert")
 
 

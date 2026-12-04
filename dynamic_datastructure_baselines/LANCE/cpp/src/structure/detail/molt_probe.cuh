@@ -63,6 +63,8 @@
 #include <thrust/tuple.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <tuple>
 
@@ -152,7 +154,23 @@ __device__ __forceinline__ void molt_count_query(bool) {}
  *                     lowest latency for a single query
  *   thread_per_query  32x the queries in flight, serial compares in registers
  */
-enum class molt_lookup_mode_t { warp_per_query, thread_per_query, level_per_thread };
+enum class molt_lookup_mode_t {
+  warp_per_query,
+  thread_per_query,
+  level_per_thread,
+  // THE FOURTH PATH. Unlike level_per_thread, which allocates a fixed tile of
+  // four threads to EVERY query regardless of degree, these two build a work
+  // list of (query, level) items and launch one thread per item, so the launch
+  // is sized to the actual level work rather than to queries x 4. Two submodes:
+  //   true_level_uncapped: one thread per level, no cap. A query with L levels
+  //                        emits L items; a batch with S total levels launches S
+  //                        threads (processed in occupancy waves).
+  //   true_level_capped:   like level_per_thread's ceiling (<= molt_lookup_tile
+  //                        threads/query, striding past the cap) but packed, so a
+  //                        one-level query emits one item, not four.
+  true_level_uncapped,
+  true_level_capped
+};
 
 /**
  * @brief Lanes per query in the level_per_thread lookup: ONE THREAD PER LEVEL.
@@ -1150,19 +1168,19 @@ __device__ __forceinline__ bool molt_walk_stops(molt_overflow_view_t const& ov,
 /// Bit 0 is never consulted, so 0 is unambiguously "unknown" rather than "level
 /// 0 only"; see molt_partition_upper_thread on why that is the safe encoding.
 template <typename vertex_t, typename edge_t>
-__device__ __forceinline__ uint32_t molt_overflow_levels(molt_overflow_view_t const& ov,
-                                                         molt_unit_t base,
-                                                         molt_unit_t nb,
-                                                         uint64_t h)
+__device__ __forceinline__ molt_level_mask_t molt_overflow_levels(molt_overflow_view_t const& ov,
+                                                                  molt_unit_t base,
+                                                                  molt_unit_t nb,
+                                                                  uint64_t h)
 {
   using geometry        = molt_geometry_t<vertex_t, edge_t>;
   auto constexpr stride = static_cast<molt_unit_t>(geometry::class_units(geometry::multi_leaf_class));
 
   auto const i = molt_overflow_index<vertex_t, edge_t>(base + stride * molt_bucket_of_product(h, nb));
-  if (!ov.covers(i)) { return 0u; }
+  if (!ov.covers(i)) { return molt_level_mask_t{0}; }
 
-  auto const w = static_cast<uint32_t>(ov.at(i)) & ((1u << molt_max_levels) - 1u);
-  return (w == 0u) ? 0u : (w | 1u);
+  auto const w = static_cast<molt_level_mask_t>(ov.at(i)) & molt_level_set_mask;
+  return (w == molt_level_mask_t{0}) ? molt_level_mask_t{0} : (w | molt_level_mask_t{1});
 }
 
 /// The one load whose address needs nothing but the key: level @p base's home
@@ -1311,7 +1329,7 @@ __device__ __noinline__ bool molt_partition_upper_thread(
   vertex_t key,
   bool iceberg,
   molt_overflow_view_t const& ov = {},
-  uint32_t named                 = 0u,
+  molt_level_mask_t named        = molt_level_mask_t{0},
   bool sector                    = false)
 {
   // `named` is the level set off the key's level-0 home bucket, and zero means
@@ -1384,11 +1402,11 @@ __device__ __noinline__ bool molt_partition_upper_warp(
   uint32_t lane,
   bool iceberg,
   molt_overflow_view_t const& ov = {},
-  uint32_t named                 = 0u)
+  molt_level_mask_t named        = molt_level_mask_t{0})
 {
   for (uint32_t i = 1; i < levels; ++i) {
     h = molt_next_level_product(h);
-    if ((named != 0u) && ((named >> i) & 1u) == 0u) { continue; }
+    if ((named != molt_level_mask_t{0}) && ((named >> i) & molt_level_mask_t{1}) == molt_level_mask_t{0}) { continue; }
     auto const lvl = growth.level_at(r, i);
     if (molt_level_has_key_warp<vertex_t, edge_t>(
           pool, lvl.base, lvl.buckets, h, key, lane, iceberg, ov)) {
@@ -2908,6 +2926,141 @@ __global__ static void molt_lookup_level_kernel(molt_device_view_t<vertex_t, edg
   if (active && (l == 0)) { found[q] = (any != 0u) ? uint8_t{1} : uint8_t{0}; }
 }
 
+/// How many work-list items a query emits for the true-level modes. One for
+/// every non-partitioned shape (inline, height-1 leaf, tree, or an out-of-range
+/// vertex), which a single thread settles with molt_lookup_thread; for a
+/// partitioned hub it is the level count, or that count clamped to
+/// molt_lookup_tile under the capped submode. The counting range runs to n+1 so
+/// the exclusive scan produces the n+1 offsets in one pass, exactly as
+/// molt_extract_prepare does; the i == n cell returns 0.
+template <typename vertex_t, typename edge_t>
+struct molt_query_items_t {
+  molt_device_view_t<vertex_t, edge_t> view;
+  raft::device_span<vertex_t const> majors;
+  bool capped;
+
+  __device__ edge_t operator()(size_t q) const
+  {
+    if (q >= majors.size()) { return edge_t{0}; }
+    auto const v = majors[q];
+    uint32_t items = 1u;
+    if ((v >= 0) && (static_cast<size_t>(v) < view.descriptors.size())) {
+      if (!view.is_inline(v)) {
+        auto const loc    = view.descriptors[v].locator;
+        auto const height = molt_height(loc);
+        if (molt_is_partitioned(height)) {
+          auto const root     = static_cast<uint64_t>(molt_root(loc));
+          auto const has_lv   = view.growth.rows != nullptr;
+          auto const levels   = has_lv ? view.growth.levels_at(height, root) : uint32_t{1};
+          auto const nonzero  = levels < 1u ? 1u : levels;
+          items = capped ? (nonzero < molt_lookup_tile ? nonzero : molt_lookup_tile) : nonzero;
+        }
+      }
+    }
+    return static_cast<edge_t>(items);
+  }
+};
+
+/// Scatters the query index into each of its work-list slots: query q owns
+/// item_q[offsets[q] .. offsets[q+1]). The per-item level index is then
+/// t - offsets[q] in the probe kernel, so no second array is materialised.
+template <typename vertex_t, typename edge_t>
+__global__ static void molt_worklist_fill_kernel(raft::device_span<edge_t const> offsets,
+                                                 raft::device_span<edge_t> item_q)
+{
+  auto const q = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x;
+  if (q + 1 >= offsets.size()) { return; }
+  for (edge_t t = offsets[q]; t < offsets[q + 1]; ++t) {
+    item_q[static_cast<size_t>(t)] = static_cast<edge_t>(q);
+  }
+}
+
+/// One thread per work-list item. A non-partitioned query has a single item and
+/// takes the ordinary serial probe; a partitioned query's items fan its levels
+/// out across threads. @p capped strides the level space by molt_lookup_tile the
+/// way molt_lookup_level_kernel does; uncapped gives every level its own thread
+/// and never loops. found is pre-zeroed, so a thread only ever writes 1, which
+/// makes the several threads of one query race on the same benign value.
+template <typename vertex_t, typename edge_t, bool has_levels, bool capped>
+__global__ static void molt_lookup_worklist_kernel(molt_device_view_t<vertex_t, edge_t> view,
+                                                   raft::device_span<vertex_t const> majors,
+                                                   raft::device_span<vertex_t const> minors,
+                                                   raft::device_span<uint8_t> found,
+                                                   raft::device_span<edge_t const> item_q,
+                                                   raft::device_span<edge_t const> offsets)
+{
+  // The total item count lives in the last offset, on the device, so the launch
+  // never had to read it back to the host. A grid-stride loop lets a fixed grid
+  // cover any total: no host sync sizes it, and a batch heavier than the launch
+  // just costs each thread an extra trip.
+  auto const total  = static_cast<size_t>(offsets[offsets.size() - 1]);
+  auto const stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  for (size_t t = threadIdx.x + static_cast<size_t>(blockIdx.x) * blockDim.x; t < total;
+       t += stride) {
+    auto const q = static_cast<size_t>(item_q[t]);
+    auto const l = static_cast<uint32_t>(static_cast<edge_t>(t) - offsets[q]);
+
+    auto const v   = majors[q];
+    auto const key = minors[q];
+    if ((v < 0) || (static_cast<size_t>(v) >= view.descriptors.size())) { continue; }
+
+    auto const desc = view.descriptors[v];
+    bool part       = false;
+    uint32_t height = 0u;
+    if (!view.is_inline(v)) {
+      height = molt_height(desc.locator);
+      part   = molt_is_partitioned(height);
+    }
+
+    if (!part) {
+      // One item for this query; the serial probe answers every non-partitioned
+      // shape, including an inline, a height-1 leaf, and a tree descent.
+      if ((l == 0u) && molt_lookup_thread<vertex_t, edge_t>(view, v, key, has_levels)) {
+        found[q] = uint8_t{1};
+      }
+      continue;
+    }
+
+    auto const loc    = desc.locator;
+    auto const root   = static_cast<uint64_t>(molt_root(loc));
+    auto const degree = molt_degree_of(desc);
+    auto const levels = has_levels ? view.growth.levels_at(height, root) : uint32_t{1};
+    auto const nb0    = molt_partition_range<vertex_t, edge_t>(loc, degree);
+
+    // This thread's starting level product, advanced the way placement advanced it.
+    auto h = molt_key_product<vertex_t>(key);
+    for (uint32_t i = 0; i < l; ++i) { h = molt_next_level_product(h); }
+
+    for (uint32_t li = l; li < levels;) {
+      molt_unit_t base{};
+      molt_unit_t nb{};
+      if (li == 0u) {
+        base = (levels > 1u) ? static_cast<molt_unit_t>(view.growth.level_at(root, 0).base)
+                             : molt_root(loc);
+        nb   = nb0;
+      } else {
+        auto const lv = view.growth.level_at(root, li);
+        base          = lv.base;
+        nb            = lv.buckets;
+      }
+
+      if (molt_level_has_key_thread<vertex_t, edge_t>(
+            view.pool, base, nb, h, key, view.iceberg, view.ov, view.sector)) {
+        found[q] = uint8_t{1};
+        break;
+      }
+
+      if constexpr (capped) {
+        for (uint32_t i = 0; i < molt_lookup_tile; ++i) { h = molt_next_level_product(h); }
+        li += molt_lookup_tile;
+      } else {
+        break;  // uncapped: one level, one thread
+      }
+    }
+  }
+}
+
 /// is edgelist[i] present? One entry per query
 template <typename vertex_t, typename edge_t>
 rmm::device_uvector<uint8_t> molt_lookup_edges(
@@ -2945,6 +3098,90 @@ rmm::device_uvector<uint8_t> molt_lookup_edges(
           view, majors, minors, found_view);
     };
     molt_dispatch_flags(has_levels, launch);
+  } else if ((mode == molt_lookup_mode_t::true_level_uncapped) ||
+             (mode == molt_lookup_mode_t::true_level_capped)) {
+    // THE WORK-LIST PATH. Count each query's items, scan to offsets, scatter the
+    // owning query into every slot, then launch one thread per item. The build
+    // is per query-set and cannot be amortised across calls the way PageRank's
+    // bucket list is, so it is timed inside the same call the caller measures.
+    auto const capped = (mode == molt_lookup_mode_t::true_level_capped);
+    auto const stream = handle.get_stream();
+    auto const n      = majors.size();
+
+    // Optional split timing: MOLT_TL_TIMING=1 prints the build and probe halves
+    // separately, so the probe-only cost can be compared against the other modes
+    // (whose lookup_ms is already probe-only). Off by default.
+    bool const tl_timing = (std::getenv("MOLT_TL_TIMING") != nullptr);
+    cudaEvent_t ev_begin{}, ev_built{}, ev_done{};
+    if (tl_timing) {
+      cudaEventCreate(&ev_begin);
+      cudaEventCreate(&ev_built);
+      cudaEventCreate(&ev_done);
+      cudaEventRecord(ev_begin, stream);
+    }
+
+    thrust::fill(handle.get_thrust_policy(), found.begin(), found.end(), uint8_t{0});
+
+    rmm::device_uvector<edge_t> offsets(n + 1, stream);
+    thrust::transform_exclusive_scan(handle.get_thrust_policy(),
+                                     thrust::make_counting_iterator(size_t{0}),
+                                     thrust::make_counting_iterator(n + 1),
+                                     offsets.begin(),
+                                     molt_query_items_t<vertex_t, edge_t>{view, majors, capped},
+                                     edge_t{0},
+                                     thrust::plus<edge_t>{});
+
+    // NO HOST READ OF THE TOTAL. item_q is sized to a cheap upper bound — the cap
+    // for the capped submode, molt_max_levels for the uncapped — so the whole
+    // build (zero, scan, scatter) and the probe all pipeline on the stream and
+    // the caller's single sync is the only one. The probe's grid-stride loop
+    // reads the real total from offsets[n] on the device.
+    auto const bound    = capped ? molt_lookup_tile : molt_max_levels;
+    auto const cap_items = n * static_cast<size_t>(bound);
+    rmm::device_uvector<edge_t> item_q(cap_items, stream);
+    auto const offsets_view = raft::device_span<edge_t const>(offsets.data(), offsets.size());
+    auto const item_q_view  = raft::device_span<edge_t>(item_q.data(), item_q.size());
+
+    auto const fill_grid = raft::grid_1d_thread_t(
+      n, molt_probe_block_size, handle.get_device_properties().maxGridSize[0]);
+    molt_worklist_fill_kernel<vertex_t, edge_t>
+      <<<fill_grid.num_blocks, fill_grid.block_size, 0, stream>>>(offsets_view, item_q_view);
+
+    auto const item_q_const = raft::device_span<edge_t const>(item_q.data(), item_q.size());
+    // A fixed grid sized to queries x tile; the grid-stride loop covers any total.
+    auto const grid = raft::grid_1d_thread_t(
+      n * molt_lookup_tile, molt_probe_block_size,
+      handle.get_device_properties().maxGridSize[0]);
+    if (tl_timing) { cudaEventRecord(ev_built, stream); }
+    auto const launch = [&](auto l) {
+      if (capped) {
+        molt_lookup_worklist_kernel<vertex_t, edge_t, decltype(l)::value, true>
+          <<<grid.num_blocks, grid.block_size, 0, stream>>>(
+            view, majors, minors, found_view, item_q_const, offsets_view);
+      } else {
+        molt_lookup_worklist_kernel<vertex_t, edge_t, decltype(l)::value, false>
+          <<<grid.num_blocks, grid.block_size, 0, stream>>>(
+            view, majors, minors, found_view, item_q_const, offsets_view);
+      }
+    };
+    molt_dispatch_flags(has_levels, launch);
+    if (tl_timing) {
+      cudaEventRecord(ev_done, stream);
+      cudaEventSynchronize(ev_done);
+      float build_ms = 0.f, probe_ms = 0.f;
+      cudaEventElapsedTime(&build_ms, ev_begin, ev_built);
+      cudaEventElapsedTime(&probe_ms, ev_built, ev_done);
+      edge_t total_dbg{0};
+      raft::update_host(&total_dbg, offsets.data() + n, 1, stream);
+      handle.sync_stream();
+      std::printf("TLTIME mode=%s build_ms=%.4f probe_ms=%.4f items=%lld\n",
+                  capped ? "cap" : "uncap", build_ms, probe_ms,
+                  static_cast<long long>(total_dbg));
+      std::fflush(stdout);
+      cudaEventDestroy(ev_begin);
+      cudaEventDestroy(ev_built);
+      cudaEventDestroy(ev_done);
+    }
   } else if (mode == molt_lookup_mode_t::warp_per_query) {
     auto const blocks = molt_probe_num_blocks(handle, majors.size());
     auto const launch = [&](auto l) {

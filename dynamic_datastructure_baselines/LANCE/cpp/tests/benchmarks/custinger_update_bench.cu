@@ -234,7 +234,14 @@ int main(int argc, char** argv)
     // they cost in isolation is exactly the question.
     double insert_ms     = 0.0;
     int64_t insert_edges = 0;
-    if (w < n_stream) {
+    // NOTE 2026-10-06: an empty arrival window is skipped. edgeInsertions
+    // sizes its grid from the batch, so an empty batch launches zero blocks
+    // and fails with "invalid configuration argument"; the bursty stream's
+    // last window can be empty. ORIGINAL:
+    //   if (w < n_stream) {
+    //     auto const win = graph_src::host_stream_window(source, w);
+    auto const win_n = (w < n_stream) ? graph_src::host_stream_window(source, w).num_edges : 0;
+    if (w < n_stream && win_n > 0) {
       auto const win = graph_src::host_stream_window(source, w);
       BatchUpdateData bud(static_cast<length_t>(win.num_edges), true,
                           static_cast<length_t>(csr.num_vertices));

@@ -165,6 +165,20 @@ struct TakePairs {
   }
 };
 
+// LOAD-BALANCER PROBE operator. An empty edge body, so forAllEdges(..., lb)
+// pays only the balancer's own cost: deriving the thread->edge assignment by
+// binary search on the degree prefix sum, and enumerating the edges. This is
+// the per-pass cost Hornet re-pays every PageRank iteration because it holds no
+// materialised work list; see the timed loop in main. Kept non-trivial enough
+// (touching the edge) that the dispatch is not optimised away.
+struct NoOpEdge {
+  unsigned long long* sink;
+  OPERATOR(Vertex& src, Edge& edge)
+  {
+    if (edge.dst_id() == static_cast<vid_t>(-1)) { atomicAdd(sink, 1ull); }
+  }
+};
+
 }  // namespace
 }  // namespace hornets_nest
 
@@ -327,6 +341,28 @@ int main(int argc, char** argv)
     auto const iters = run(lb);
     cudaDeviceSynchronize();
     auto const p1 = std::chrono::steady_clock::now();
+
+    // LOAD-BALANCER PROBE. index_ms above charges only building `lb` once; but
+    // Hornet re-runs the balanced traversal every iteration (forAllEdges(...,lb)
+    // inside run), because nothing is materialised. Here we time that recurring
+    // cost directly: the same iteration_max passes with a no-op edge operator,
+    // so the result is balancer + edge-dispatch alone, measured as it is paid.
+    // One untimed warmup pass, matching the walk's.
+    thrust::device_vector<unsigned long long> d_lb_sink(1, 0ull);
+    NoOpEdge noop{thrust::raw_pointer_cast(d_lb_sink.data())};
+    forAllEdges(hornet, noop, lb);
+    cudaDeviceSynchronize();
+    auto const lb0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < hd().iteration_max; ++it) { forAllEdges(hornet, noop, lb); }
+    cudaDeviceSynchronize();
+    auto const lb1    = std::chrono::steady_clock::now();
+    auto const lb_ms  = std::chrono::duration<double, std::milli>(lb1 - lb0).count();
+    std::printf("LBPROBE baseline=Hornet graph=\"%s\" pct=%.3f w=%d iters=%d "
+                "index_ms=%.3f lb_ms=%.3f lb_ms_per_iter=%.4f\n",
+                name, sl.pct, sl.w, hd().iteration_max,
+                std::chrono::duration<double, std::milli>(i1 - i0).count(),
+                lb_ms, lb_ms / hd().iteration_max);
+    std::fflush(stdout);
 
     // Untimed from here down.
     auto const ranked =

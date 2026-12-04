@@ -129,7 +129,18 @@ int main(int argc, char** argv)
   std::unique_ptr<pool_mr_t> pool_mr;
   std::unique_ptr<stats_mr_t> stats_mr;
   if (args.rmm_pool) {
-    pool_mr  = std::make_unique<pool_mr_t>(&cuda_mr, size_t{1} << 30);
+    // MAXPOOL: pre-grab one large contiguous arena up front rather than letting the
+    // pool grow in geometric chunks. At high scale a single big request can fail to
+    // FRAGMENTATION on a device that still holds the free bytes. The base source was
+    // allocated before this on the default resource, so the pool takes a share of what
+    // is free NOW; the statistics adaptor still counts only the bytes sub-allocated.
+    // ORIGINAL: pool_mr_t(&cuda_mr, size_t{1} << 30) — 1 GiB initial, grow on demand.
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    // the pool requires the initial size to be a multiple of 256 bytes, so round down.
+    size_t pool_sz = static_cast<size_t>(static_cast<double>(free_b) * 0.90);
+    pool_sz &= ~static_cast<size_t>(255);
+    pool_mr  = std::make_unique<pool_mr_t>(&cuda_mr, pool_sz, pool_sz);
     stats_mr = std::make_unique<stats_mr_t>(pool_mr.get());
     rmm::mr::set_current_device_resource_ref(*stats_mr);
   }
